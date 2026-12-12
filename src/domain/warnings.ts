@@ -24,6 +24,10 @@ export const NmrWarningCodes = {
   StereoNonequivalentMerged: "NMR_STEREO_NONEQUIVALENT_MERGED",
   PotentiallyDiastereotopicHydrogens: "NMR_POTENTIALLY_DIASTEREOTOPIC_HYDROGENS",
   PotentiallyDiastereotopicMethyls: "NMR_POTENTIALLY_DIASTEREOTOPIC_METHYLS",
+  /** Diastereotopic CH2 resonances were split into two ¹H signals by a labelled rule-of-thumb estimate. */
+  DiastereotopicSplitEstimated: "NMR_DIASTEREOTOPIC_SPLIT_ESTIMATED",
+  /** The structure is outside what the diastereotopic split analyses; no CH2 was split. */
+  DiastereotopicSplitSkipped: "NMR_DIASTEREOTOPIC_SPLIT_SKIPPED",
   /** The GNN model for a nucleus is missing, failed its checksum, or failed to load: HOSE lookup used. */
   GnnModelUnavailable: "NMR_GNN_MODEL_UNAVAILABLE",
   /** GNN inference failed for this structure: HOSE lookup used. */

@@ -25,7 +25,8 @@ import {
   HD_ESTIMATE_LABEL,
   HD_SVG_FOOTER_PREFIX,
   HH_ESTIMATE_CAPTION_SENTENCE,
-  RULE_ESTIMATE_MARKER
+  RULE_ESTIMATE_MARKER,
+  SPLIT_HALF_METHOD_LABELS
 } from "../report/labels";
 import { renderStickSpectrumSvg } from "../report/stickSpectrumSvg";
 
@@ -40,13 +41,15 @@ import { renderStickSpectrumSvg } from "../report/stickSpectrumSvg";
  *   2. per resonance: the J cell holds one H–D estimate marker per ²H coupling, the spectrum peak
  *      labels of every H–D-coupled resonance carry the H–D estimate label, the caption carries the
  *      H–D estimate sentence, and the exported stick-spectrum SVG labels carry the marker;
- *   3. every ¹H shift row names its method (GNN prediction / HOSE lookup) and a tier: high / medium /
- *      low for GNN and HOSE-lookup rows, or the documented rule-estimate marker "est." (docs/gnn-model.md)
- *      for rule-estimated rows only, which must also be visibly labeled as rule estimates; never a
- *      percentage;
+ *   3. every ¹H shift row names its method (GNN prediction / HOSE lookup, or for one half of a split
+ *      diastereotopic CH₂ "rule estimate (GNN mean)" / "rule estimate (HOSE mean)") and a tier: high /
+ *      medium / low for GNN and HOSE-lookup rows, or the documented rule-estimate marker "est."
+ *      (docs/gnn-model.md) for rule-estimated rows only, which must also be visibly labeled as rule
+ *      estimates; never a percentage;
  *   4. the pending report never shows an H–D value without the marker.
  * It runs once with the real bundled ONNX model and once with the model forced unavailable (the HOSE
- * fallback, forced the way f19Prediction.test.ts does it: a runtime whose asset fetch fails).
+ * fallback, forced the way f19Prediction.test.ts does it: a runtime whose asset fetch fails), and the
+ * method/tier checks run again on structures whose diastereotopic CH₂ the command splits.
  */
 
 // ONNX Runtime Web's Node loader sets `global.Worker`; undo it so other test files are unaffected.
@@ -71,6 +74,8 @@ const ESTIMATE_SHORT_LABEL = HD_ESTIMATE_LABEL;
 const J_HD_STATEMENT = `J(HD) = ${DEUTERIUM_PROTON_GYROMAGNETIC_RATIO.toFixed(4)} × J(HH)`;
 const ALLOWED_TIERS = ["high", "medium", "low"] as const;
 const ALLOWED_METHODS = ["GNN prediction", "HOSE lookup"] as const;
+/** The Method cell of a split CH₂ half names the predictor of the mean it was split around. */
+const ALLOWED_SPLIT_METHODS = [SPLIT_HALF_METHOD_LABELS.gnn, SPLIT_HALF_METHOD_LABELS.hose] as const;
 
 /** Anything that names an H–D coupling. */
 const HD_MENTION = /H[–-]D|J\(HD\)|¹H[–-]²H|\bHD\b/;
@@ -175,7 +180,13 @@ function perResonanceProblems(report: PluginPanelReport, result: NmrPredictionRe
       const nucleus = table.columns.indexOf("Nucleus");
       const jColumn = table.columns.indexOf("J est. (Hz)");
       const atoms = table.columns.indexOf("Atoms");
-      const rows = table.rows.filter((row) => row[nucleus]?.startsWith("¹H") && row[atoms] === atomsKey(resonance));
+      const shift = table.columns.findIndex((column) => column.startsWith("δ"));
+      // The two halves of a split CH₂ share their atoms; their shifts tell them apart.
+      const rows = table.rows.filter((row) =>
+        row[nucleus]?.startsWith("¹H") &&
+        row[atoms] === atomsKey(resonance) &&
+        (!resonance.diastereotopicSplit || row[shift]?.replace(/^≈/, "") === resonance.deltaPpm.toFixed(2))
+      );
       if (rows.length !== 1) {
         problems.push(`${where}: expected exactly one table row, found ${rows.length}`);
         continue;
@@ -247,6 +258,7 @@ function pendingProblems(report: PluginPanelReport): string[] {
 function methodAndTierProblems(report: PluginPanelReport, result: NmrPredictionResult): string[] {
   const problems: string[] = [];
   const ruleEstimatedAtoms = new Set(result.resonances.filter(isRuleEstimated).map(atomsKey));
+  const splitAtoms = new Set(result.resonances.filter((resonance) => resonance.diastereotopicSplit).map(atomsKey));
   let protonRows = 0;
   report.sections.forEach((section, index) => {
     const name = sectionName(section, index);
@@ -273,11 +285,12 @@ function methodAndTierProblems(report: PluginPanelReport, result: NmrPredictionR
       if (!row[nucleus]?.startsWith("¹H")) return;
       protonRows += 1;
       const where = `${name} row ${rowIndex} (δ ${row[section.columns.findIndex((c) => c.startsWith("δ"))]})`;
-      if (method < 0) problems.push(`${where}: table has no Method column`);
-      else if (!(ALLOWED_METHODS as readonly string[]).includes(row[method])) {
-        problems.push(`${where}: method "${row[method]}" is not ${ALLOWED_METHODS.join(" or ")}`);
-      }
       const atoms = section.columns.indexOf("Atoms");
+      const allowedMethods: readonly string[] = splitAtoms.has(row[atoms]) ? ALLOWED_SPLIT_METHODS : ALLOWED_METHODS;
+      if (method < 0) problems.push(`${where}: table has no Method column`);
+      else if (!allowedMethods.includes(row[method])) {
+        problems.push(`${where}: method "${row[method]}" is not ${allowedMethods.join(" or ")}`);
+      }
       const isRule = ruleEstimatedAtoms.has(row[atoms]);
       if (confidence < 0) problems.push(`${where}: table has no Confidence (tier) column`);
       else {
@@ -438,6 +451,51 @@ describe("release label gate: composed ¹H report for deuterated structures", ()
   }
 });
 
+/** Structures whose diastereotopic CH₂ the ¹H command splits (no deuterium: the split declines isotopes). */
+const SPLIT_STRUCTURES = [
+  { name: "2-butanol (sp3 CH2 beside a stereocentre)", smiles: "CCC(C)O" },
+  { name: "1-bromo-1-chloroethene (=CH2 is the only ¹H signal)", smiles: "C=C(Cl)Br" }
+] as const;
+
+describe("release label gate: composed ¹H report for split diastereotopic CH₂", () => {
+  for (const path of PATHS) {
+    describe(path.name, () => {
+      for (const structure of SPLIT_STRUCTURES) {
+        describe(structure.name, () => {
+          let composed: Awaited<ReturnType<typeof runProtonCommand>>;
+          beforeAll(async () => {
+            composed = await runProtonCommand(structure.smiles, path.fetchAsset);
+          }, 120_000);
+
+          it("is a valid panel report with a split pair whose mean came from the intended path", () => {
+            expect(PluginPanelReportSchema.safeParse(composed.report).success).toBe(true);
+            const resonances = composed.result.resonances.filter((r) => r.nucleus === "1H");
+            const halves = resonances.filter((r) => r.diastereotopicSplit);
+            expect(halves.map((r) => r.diastereotopicSplit?.half)).toEqual(["a", "b"]);
+            // Every predicted shift (a split pair's mean included) has the path's method.
+            expect(resonances.map((r) => r.diastereotopicSplit?.meanProvenance.method ?? r.method)).toEqual(resonances.map(() => path.method));
+            expect(halves.every(isRuleEstimated)).toBe(true);
+          });
+
+          it("gives every ¹H shift row a method and a tier, the split halves included", () => {
+            expect(methodAndTierProblems(composed.report, composed.result), "method/tier problems").toEqual([]);
+            const table = composed.report.sections.find((section) => section.kind === "table" && section.columns.includes("Method"));
+            if (table?.kind !== "table") throw new Error("no shift table with a Method column");
+            const methods = table.rows.map((row) => row[table.columns.indexOf("Method")]);
+            const expected = path.method === "GNN prediction" ? SPLIT_HALF_METHOD_LABELS.gnn : SPLIT_HALF_METHOD_LABELS.hose;
+            expect(methods.filter((method) => method === expected)).toHaveLength(2);
+          });
+
+          it("finds one table row per resonance, each half by its own shift", () => {
+            expect(perResonanceProblems(composed.report, composed.result), "per-resonance problems").toEqual([]);
+            expect(hdWordingProblems(composed.report, composed.result), "H–D wording problems").toEqual([]);
+          });
+        });
+      }
+    });
+  }
+});
+
 describe("release label gate: the checks themselves bite", () => {
   const COLUMNS = ["Nucleus", "δ (ppm)", "Method", "Equiv.", "Mult. (est.)", "J est. (Hz)", "± σ (ppm)", "Confidence", "Atoms", "Environment"];
   const row = (over: Partial<Record<string, string>> = {}): string[] => {
@@ -503,6 +561,25 @@ describe("release label gate: the checks themselves bite", () => {
     expect(methodAndTierProblems(tableReport([row({ Method: "HOSE lookup" })]), resultOf(rule)).join()).toMatch(/does not start with "est\."/);
     expect(methodAndTierProblems(tableReport([ruleRow.map((c, i) => (i === 1 ? "1.20" : c))]), resultOf(rule)).join()).toMatch(/not marked "≈"/);
     expect(methodAndTierProblems(tableReport([ruleRow.map((c, i) => (i === 9 ? "env" : c))]), resultOf(rule)).join()).toMatch(/does not say "rule-estimated"/);
+  });
+
+  it("requires a split half's row to name a split method, and no other row to", () => {
+    const half = (id: string, deltaPpm: number) => resonance({
+      id, deltaPpm, source: "rule-estimate", evidence: { method: "rule-estimated" },
+      diastereotopicSplit: { half: id.endsWith("a") ? "a" : "b", site: "sp3", meanPpm: 1.3, gapPpm: 0.2, meanProvenance: { method: "GNN prediction" } }
+    });
+    const result = resultOf(half("r1-a", 1.4), half("r1-b", 1.2));
+    const splitRow = (over: Partial<Record<string, string>>) =>
+      row({ Method: SPLIT_HALF_METHOD_LABELS.gnn, Confidence: "est. · mean high", Environment: "rule-estimated (split)", ...over });
+    const rows = [splitRow({ "δ (ppm)": "≈1.40" }), splitRow({ "δ (ppm)": "≈1.20" })];
+    expect(methodAndTierProblems(tableReport(rows), result)).toEqual([]);
+    for (const method of ["—", "GNN prediction", "HOSE lookup"]) {
+      expect(methodAndTierProblems(tableReport([splitRow({ "δ (ppm)": "≈1.40", Method: method }), rows[1]]), result).join())
+        .toMatch(new RegExp(`method "${method}" is not rule estimate`));
+    }
+    // A split label on a row that is not a split half.
+    expect(methodAndTierProblems(tableReport([row({ Method: SPLIT_HALF_METHOD_LABELS.gnn })]), resultOf(resonance())).join())
+      .toMatch(/is not GNN prediction or HOSE lookup/);
   });
 
   it("rejects a section kind it does not know", () => {

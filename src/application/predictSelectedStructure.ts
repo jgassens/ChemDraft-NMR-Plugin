@@ -21,6 +21,7 @@ import {
   composePendingReport,
   composePredictionReport
 } from "../report/composePredictionReport";
+import { withDiastereotopicSplit } from "../providers/diastereotopic";
 import { determineAnalysisStatus } from "./determineAnalysisStatus";
 import { isCancellationError, mapSelectedMoleculeToPredictionInput, toCommandError } from "./mapSelection";
 
@@ -33,6 +34,8 @@ export interface NmrCommandConfig {
   statistic?: "median" | "mean";
   hoseLevels?: readonly number[];
   ignoreLabileHydrogens?: boolean;
+  /** Split diastereotopic CH2 ¹H resonances as labelled rule estimates (default true). */
+  splitDiastereotopicProtons?: boolean;
 }
 
 /**
@@ -97,18 +100,22 @@ export async function predictSelectedStructure(
     options: {
       statistic: config.statistic ?? "median",
       hoseLevels: config.hoseLevels ?? [4, 3, 2, 1],
-      ignoreLabileHydrogens: config.ignoreLabileHydrogens ?? true
+      ignoreLabileHydrogens: config.ignoreLabileHydrogens ?? true,
+      splitDiastereotopicProtons: config.splitDiastereotopicProtons ?? true
     },
     sourceFingerprint: source.sourceFingerprint
   };
 
   try {
-    const result = await services.predictor.predict(request, signal);
+    const predicted = await services.predictor.predict(request, signal);
     if (signal?.aborted) {
       // The panel closed (or a rerun superseded) while predicting: write nothing and do not reopen
       // the panel with a late result (ADR-0012).
       return { ok: false, error: { code: NmrErrorCodes.PredictionCancelled, message: "Prediction was cancelled." } };
     }
+    // One post-processing step for every provider (GNN and HOSE alike): diastereotopic CH2 pairs
+    // become two labelled rule-estimate resonances. ¹H only; every other resonance is passed through.
+    const result = applyDiastereotopicSplit(predicted, request);
     const status = determineAnalysisStatus(result);
 
     await analysis.write<NmrPredictionResult>({
@@ -142,6 +149,14 @@ export async function predictSelectedStructure(
     await panels?.showReport(nmrPredictorPanelId, withRerun(composeErrorReport(source, normalized)));
     return { ok: false, error: normalized };
   }
+}
+
+/** The diastereotopic split step, or the result itself when the request turned it off. */
+export function applyDiastereotopicSplit(result: NmrPredictionResult, request: NmrPredictionRequest): NmrPredictionResult {
+  if (request.options.splitDiastereotopicProtons === false) return result;
+  return withDiastereotopicSplit(result, request.structure, {
+    ignoreLabileHydrogens: request.options.ignoreLabileHydrogens
+  });
 }
 
 /** The generic record has one method string, while the payload can mix measured HOSE values with
