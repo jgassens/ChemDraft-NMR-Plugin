@@ -16,7 +16,8 @@ export const ChemicalStructureInputSchema = z.object({
 export const NmrPredictionOptionsSchema = z.object({
   statistic: z.enum(["median", "mean"]),
   hoseLevels: z.array(z.number()),
-  ignoreLabileHydrogens: z.boolean()
+  ignoreLabileHydrogens: z.boolean(),
+  splitDiastereotopicProtons: z.boolean().optional()
 });
 
 export const NmrPredictionRequestSchema = z.object({
@@ -71,19 +72,32 @@ const NmrMultipletSchema = z.object({
   couplings: z.array(NmrCouplingSchema)
 });
 
+const NmrResonanceSourceSchema = z.enum(["lookup", "rule-estimate", "model"]);
+const NmrResonanceMethodSchema = z.enum(["GNN prediction", "HOSE lookup"]);
+const NmrModelTierSchema = z.enum(["high", "medium", "low"]);
+
+const NmrReferenceLookupSchema = z.object({
+  method: z.literal("HOSE lookup"),
+  deltaPpm: z.number(),
+  matchedSphere: z.number(),
+  sampleCount: z.number(),
+  environmentCode: z.string().optional()
+});
+
+const NmrCrossCheckSchema = z.object({
+  incrementPpm: z.number(),
+  disagrees: z.boolean(),
+  reason: z.enum(["routine-applicability", "weak-applicability", "high-dispersion"]).optional(),
+  estimator: NmrEstimateProvenanceSchema.optional()
+});
+
 const NmrResonanceSchema = z.object({
   id: z.string(),
   nucleus: NmrNucleusSchema,
-  source: z.enum(["lookup", "rule-estimate", "model"]).optional(),
-  method: z.enum(["GNN prediction", "HOSE lookup"]).optional(),
-  tier: z.enum(["high", "medium", "low"]).optional(),
-  reference: z.object({
-    method: z.literal("HOSE lookup"),
-    deltaPpm: z.number(),
-    matchedSphere: z.number(),
-    sampleCount: z.number(),
-    environmentCode: z.string().optional()
-  }).optional(),
+  source: NmrResonanceSourceSchema.optional(),
+  method: NmrResonanceMethodSchema.optional(),
+  tier: NmrModelTierSchema.optional(),
+  reference: NmrReferenceLookupSchema.optional(),
   disagreesWithReference: z.boolean().optional(),
   modelDeclines: z.array(z.string()).optional(),
   deltaPpm: z.number(),
@@ -92,11 +106,23 @@ const NmrResonanceSchema = z.object({
   uncertainty: NmrPredictionUncertaintySchema.optional(),
   evidence: NmrPredictionEvidenceSchema.optional(),
   multiplet: NmrMultipletSchema.optional(),
-  crossCheck: z.object({
-    incrementPpm: z.number(),
-    disagrees: z.boolean(),
-    reason: z.enum(["routine-applicability", "weak-applicability", "high-dispersion"]).optional(),
-    estimator: NmrEstimateProvenanceSchema.optional()
+  crossCheck: NmrCrossCheckSchema.optional(),
+  diastereotopicSplit: z.object({
+    half: z.enum(["a", "b"]),
+    site: z.enum(["sp3", "alkene"]),
+    meanPpm: z.number(),
+    gapPpm: z.number(),
+    meanProvenance: z.object({
+      source: NmrResonanceSourceSchema.optional(),
+      method: NmrResonanceMethodSchema.optional(),
+      tier: NmrModelTierSchema.optional(),
+      evidence: NmrPredictionEvidenceSchema.optional(),
+      reference: NmrReferenceLookupSchema.optional(),
+      disagreesWithReference: z.boolean().optional(),
+      modelDeclines: z.array(z.string()).optional(),
+      uncertainty: NmrPredictionUncertaintySchema.optional(),
+      crossCheck: NmrCrossCheckSchema.optional()
+    })
   }).optional(),
   flags: z.array(z.string())
 });

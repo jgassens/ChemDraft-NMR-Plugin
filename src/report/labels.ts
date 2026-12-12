@@ -25,3 +25,14 @@ export const HD_SVG_FOOTER_PREFIX = "H–D: typical first-order estimates; spin-
 
 /** Inline suffix on one H–D coupling value in a J cell. */
 export const HD_ESTIMATE_J_SUFFIX = ` (${HD_ESTIMATE_LABEL})`;
+
+/**
+ * Method cell of one half of a diastereotopic CH2 split: the half is a rule estimate placed around the
+ * predicted mean, and the label names what predicted that mean.
+ */
+export const SPLIT_HALF_METHOD_LABELS = {
+  gnn: "rule estimate (GNN mean)",
+  hose: "rule estimate (HOSE mean)",
+  rule: "rule estimate (rule-estimated mean)",
+  unknown: "rule estimate (split mean)"
+} as const;

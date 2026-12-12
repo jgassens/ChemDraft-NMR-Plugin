@@ -8,9 +8,16 @@
 /**
  * CLI compatibility markers: constitutional-equivalence-grouping groups constitutionally equivalent
  * nuclei; diastereotopic-disclosure identifies diastereotopic nuclei; truthful-spectrum-caption labels
- * estimated spectrum data accurately. Entries are only ever added, never removed or renamed.
+ * estimated spectrum data accurately; diastereotopic-split-estimate shows diastereotopic CH2 hydrogens as
+ * two ¹H signals, labelled rule estimates (src/providers/diastereotopic). Entries are only ever added,
+ * never removed or renamed.
  */
-export const NMR_PLUGIN_CAPABILITIES = ["constitutional-equivalence-grouping", "diastereotopic-disclosure", "truthful-spectrum-caption"] as const;
+export const NMR_PLUGIN_CAPABILITIES = [
+  "constitutional-equivalence-grouping",
+  "diastereotopic-disclosure",
+  "truthful-spectrum-caption",
+  "diastereotopic-split-estimate"
+] as const;
 
 export * from "./domain/contracts";
 export { NmrError, NmrErrorCodes, isNmrError, type NmrErrorCode } from "./domain/errors";

@@ -9,7 +9,11 @@ and flags them as stale when the structure changes.
 lookup over NMRShiftDB2 statistics as cross-check and fallback; ³¹P shifts come
 from the HOSE lookup alone. ¹⁹F shifts are given for **CF3 only**: a GNN trained on
 NMRexp, with an NMRexp HOSE table as cross-check and fallback. Every shift is labeled
-**GNN prediction** or **HOSE lookup**. See [GNN shift predictor](docs/gnn-model.md).
+**GNN prediction** or **HOSE lookup**, or, where a rule of thumb rather than either
+predictor gives the value, **rule estimate** (marked `≈` and `est.`): an additive
+increment or functional-class value, or one of the two halves of a split
+diastereotopic CH₂ (see "Diastereotopic CH₂ split" below). See
+[GNN shift predictor](docs/gnn-model.md).
 
 This repo builds the **installable plugin package** — the `nmr-predictor-<version>.zip`
 a ChemDraft host downloads and installs (ADR-0029/M35). It compiles only against
@@ -123,9 +127,12 @@ tree.
   HOSE value remains the stored primary value; the panel always shows the
   HOSE/increment comparison state and reports exact coverage. Every CH₂ is checked
   on a component-local copy with explicit hydrogens; when OpenChemLib assigns its
-  two hydrogens different diastereotopic IDs, they receive a disclosure rather
-  than fabricated separate shifts. This includes alkene and ring stereochemistry,
-  not only structures containing an atom stereocenter. When a carbon carries
+  two hydrogens different diastereotopic IDs, they receive a disclosure: the
+  model predicts one shift per carbon, not separate diastereotopic values. This
+  includes alkene and ring stereochemistry, not only structures containing an atom
+  stereocenter. By default the command then shows such a CH₂ as two ¹H signals
+  labeled as a rule-of-thumb estimate (see "Diastereotopic CH₂ split" below).
+  When a carbon carries
   exactly two methyl groups and the structure contains a stereocenter, the pair may be
   diastereotopic; the warning is shown for both ¹H and ¹³C, while the model keeps
   one shift for the pair and does not fabricate separate values. Tert-butyl
@@ -191,6 +198,78 @@ are not modelled. Deuterium caveats keep the analysis status partial even when
 all shifts have database matches. Other isotope labels retain the existing refusal behavior.
 See [deuterated environment matching](docs/deuterated-environments.md) for examples
 and the warning range.
+
+### Diastereotopic CH₂ split (rule-of-thumb estimate)
+
+Both predictors give one ¹H shift per carbon, so the two hydrogens of a CH₂ share
+it even where they are diastereotopic and would give two signals (the C3 CH₂ of
+2-butanol). By default the ¹H command shows each such CH₂ as two signals, one for
+each of its two hydrogens, placed symmetrically around the predicted shift. Where
+several equivalent CH₂ carbons share one resonance (the two =CH₂ of
+1,3-butadiene), each of the two signals takes one hydrogen from every such carbon,
+so a signal can stand for more than one proton. **The split is a rule-of-thumb
+estimate, not a measured value and not a model prediction.** A trained per-proton
+model will replace it.
+
+- **Which CH₂.** Two hydrogens on one carbon are split when OpenChemLib gives them
+  different stereo-aware IDs in every stereoisomer the drawing allows (an undrawn
+  stereocentre is tried both ways). An sp³ CH₂ and a terminal =CH₂ whose partner
+  carbon carries two different groups (propene, not 2-methylpropene) qualify.
+  Enantiotopic pairs (ethanol, ethyl acetate) are never split. Unspecified
+  2,4-pentanediol (meso or dl) is not split, because only the meso form has
+  diastereotopic C3 hydrogens.
+- **The gap.** The predicted shift stays the mean of the pair; the halves sit at
+  mean ± gap / 2. The gap depends on the number of bonds to the nearest stereocentre:
+  0.20 ppm (one bond), 0.10 ppm (two bonds), 0.05 ppm (three or more, or no
+  stereocentre in an open chain). A ring CH₂ that is diastereotopic only through
+  ring stereo gets 0.25 ppm, and a terminal =CH₂ gets 0.15 ppm. None of these values
+  is fitted to data.
+- **Couplings.** Each half has a geminal ²J of 14 Hz (sp³) or 1.5 Hz (=CH₂). A
+  =CH₂ half couples to the vinylic H on its partner carbon with 17 Hz (trans) or
+  10 Hz (cis), and that vinylic H's multiplet is rebuilt to match (its shift is
+  unchanged). Each half also keeps the predictor's vicinal couplings to
+  neighbouring protons with their partner counts. All couplings remain typical
+  first-order estimates.
+- **Labels.** Each half has `source: "rule-estimate"` and evidence
+  `rule-estimated` with estimator `chemdraft.h1-diastereotopic-split` (version 1),
+  whose method names what the mean came from (GNN prediction or HOSE lookup). It
+  is shown with the usual estimate markers: `≈` shift, `est.` confidence, and `est.`
+  spectrum label. The halves carry no model tier, reference match or σ of their
+  own. What the GNN or HOSE lookup actually predicted for the pair (shift, method,
+  tier, evidence, reference) stays on each half in `diastereotopicSplit`. The
+  result gains the info warning `NMR_DIASTEREOTOPIC_SPLIT_ESTIMATED` listing the
+  split carbons, and the analysis status is partial, as for every rule estimate.
+  `NMR_POTENTIALLY_DIASTEREOTOPIC_HYDROGENS` is kept unchanged, because the model
+  itself still predicts one shift per carbon.
+- **Not split.** A structure with 3D coordinates (a molfile whose header marks it
+  3D in its dimension code, columns 21–22 of line 2, even with flat coordinates, or CXSMILES conformer coordinates with a nonzero
+  z), an isotope label (²H included), an enhanced stereo (AND/OR) group (in a
+  molfile or as a CXSMILES `&n` / `on` group), more than one molecule, more than
+  three undrawn stereocentres, an undrawn E/Z bond, or more than 30 heavy atoms
+  with undrawn stereo is not split. Where such a structure has a CH₂ signal that
+  could have been split, the result carries `NMR_DIASTEREOTOPIC_SPLIT_SKIPPED`. A
+  resonance is split only when its counts say it is an unsplit pair, two hydrogens
+  on every carbon it covers; one that already stands for single protons is left as
+  predicted. ¹³C, ¹⁹F and ³¹P results, and every ¹H shift outside a split pair, are
+  never changed.
+- **Where it runs, and turning it off.** The split is one step of
+  `predictSelectedStructure`, after the predictor. Its configuration
+  (`NmrCommandConfig`) takes `splitDiastereotopicProtons: false` (default `true`;
+  beside `ignoreLabileHydrogens`), which gives exactly the predictor's output, one
+  signal per CH₂. The desktop ¹H command (**Analyze** menu) always splits: it has
+  no setting to turn the split off. A request sent straight to a predictor
+  (`GnnShiftPredictor`, `OclHosePredictor`, or the worker) is never split, whatever
+  its `splitDiastereotopicProtons` option says. The table names each half's method
+  `rule estimate (GNN mean)`, `rule estimate (HOSE mean)` or, when the mean is
+  itself a rule estimate, `rule estimate (rule-estimated mean)`, and its Confidence
+  cell gives the mean's own tier and comparison after `est. · mean`. The spectrum
+  draws no comparison value (HOSE lookup or increment) beside a half: that value
+  belongs to the pair's mean, not to either half. Hosts can
+  detect the behaviour by the capability `diastereotopic-split-estimate`.
+
+The rules come from ChemDraft's NMR teaching game, where they were reviewed before
+they were ported here. The code is in `src/providers/diastereotopic/`, and it runs
+as one step after either predictor in `src/application/predictSelectedStructure.ts`.
 
 ## ¹H and ¹³C accuracy
 

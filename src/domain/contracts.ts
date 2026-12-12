@@ -37,6 +37,12 @@ export interface NmrPredictionOptions {
   statistic: "median" | "mean";
   hoseLevels: readonly number[];
   ignoreLabileHydrogens: boolean;
+  /**
+   * Show each diastereotopic CH2 as two ¹H resonances, split around the predicted shift by a labelled
+   * rule-of-thumb estimate (src/providers/diastereotopic). Absent means true; false keeps one resonance
+   * per CH2 exactly as predicted. Optional so requests written before it stay valid.
+   */
+  splitDiastereotopicProtons?: boolean;
 }
 
 export interface NmrPredictionRequest {
@@ -171,7 +177,39 @@ export interface NmrResonance {
     /** Current producers always supply this. Optionality preserves older schema-v1 session data. */
     estimator?: NmrEstimateProvenance;
   };
+  /**
+   * Present on each half of a diastereotopic CH2 pair split by the rule-of-thumb estimate. The half's
+   * own shift is then a rule estimate (source "rule-estimate", evidence "rule-estimated"); what the
+   * model or lookup actually predicted for the pair is kept here.
+   */
+  diastereotopicSplit?: NmrDiastereotopicSplit;
   flags: readonly string[];
+}
+
+/** The predicted shift a diastereotopic split started from, with the provenance it had unsplit. */
+export interface NmrDiastereotopicSplit {
+  /** "a" is the downfield half (mean + gap / 2), "b" the upfield half (mean − gap / 2). */
+  half: "a" | "b";
+  /** "sp3" for a CH2, "alkene" for a terminal =CH2. */
+  site: "sp3" | "alkene";
+  /** The predicted shift for the pair (GNN prediction or HOSE lookup); the two halves average to it. */
+  meanPpm: number;
+  /** The rule-of-thumb gap between the two halves, in ppm. Not fitted, not predicted. */
+  gapPpm: number;
+  /** The unsplit resonance's provenance fields, unchanged. They describe `meanPpm`, not this half. */
+  meanProvenance: NmrPredictedMeanProvenance;
+}
+
+export interface NmrPredictedMeanProvenance {
+  source?: NmrResonance["source"];
+  method?: NmrResonanceMethod;
+  tier?: NmrModelTier;
+  evidence?: NmrPredictionEvidence;
+  reference?: NmrReferenceLookup;
+  disagreesWithReference?: boolean;
+  modelDeclines?: readonly string[];
+  uncertainty?: NmrPredictionUncertainty;
+  crossCheck?: NmrResonance["crossCheck"];
 }
 
 /** Preserve estimate labelling for saved results predating the explicit source field. */

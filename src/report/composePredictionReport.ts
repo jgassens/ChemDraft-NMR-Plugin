@@ -32,7 +32,8 @@ import {
   HD_ESTIMATE_J_SUFFIX,
   HD_ESTIMATE_LABEL,
   HH_ESTIMATE_CAPTION_SENTENCE,
-  RULE_ESTIMATE_MARKER
+  RULE_ESTIMATE_MARKER,
+  SPLIT_HALF_METHOD_LABELS
 } from "./labels";
 import { NmrWarningCodes } from "../domain/warnings";
 import { deuteriumMultipletComponents, hasDeuteriumCoupling } from "./deuteriumMultiplet";
@@ -49,6 +50,10 @@ const MIXED_METHOD_NOTE =
 const RULE_ONLY_NOTE =
   "Rule-estimated shifts from bounded increment and functional-class tables; no HOSE reference match " +
   "contributed to this result. Treat these values as coarse estimates, not experimental-reference predictions.";
+const RULE_WITH_GNN_REFERENCE_NOTE =
+  "Rule-estimated shifts (marked ≈) come from bounded increment and functional-class tables, with no HOSE reference match " +
+  "of their own. HOSE reference statistics from NMRShiftDB2 appear only beside GNN shifts, where they set those shifts' " +
+  "confidence tiers. Treat the rule-estimated values as coarse estimates, not experimental-reference predictions.";
 const NO_RESULT_NOTE =
   "No applicable resonance was produced: neither the configured reference database nor the bounded " +
   "rule tables yielded a supported shift. See the notices for the omitted chemistry.";
@@ -69,6 +74,12 @@ const F19_NOTE =
   "the training data; tiers are names, not probabilities. Shifts labeled HOSE lookup are NMRexp-derived reference statistics " +
   "shown where the GNN declined or was unavailable.";
 const F19_NO_RESULT_NOTE = `No ¹⁹F shift is shown. ${F19_SCOPE} See the notices.`;
+const SPLIT_NOTE =
+  "Rows whose method reads rule estimate (GNN mean) or rule estimate (HOSE mean) are the two halves of a diastereotopic CH₂: " +
+  "a rule-of-thumb split placed symmetrically around the predicted shift for the pair, which is the GNN prediction or HOSE " +
+  "lookup named. The mean is predicted; the split is not a prediction and not a measured value.";
+const RULE_MEAN_SPLIT_NOTE =
+  `Where the method reads ${SPLIT_HALF_METHOD_LABELS.rule}, the mean itself is a rule estimate with no database match.`;
 const OTHER_METHOD_NOTE =
   "Method-derived predicted shifts from the reported backend. They are predictions, not experimental " +
   "measurements; consult the engine provenance and notices for method-specific limits.";
@@ -157,11 +168,7 @@ export function composePredictionReport(
     }
     sections.push(resonanceTable(result));
     if (methods.hasRules) {
-      sections.push({
-        kind: "text",
-        title: "Rule-estimate legend",
-        body: "≈ / est. = rule-estimated shift with no database match. Spectrum labels include est.; linked peaks are muted/italic and exported SVG sticks are dashed. Atom indices are zero-based; ¹H indices identify host atoms."
-      });
+      sections.push({ kind: "text", title: "Rule-estimate legend", body: ruleEstimateLegend(methods) });
     }
   }
   sections.push(...noticeSections(result));
@@ -185,6 +192,67 @@ export function composePredictionReport(
   };
 }
 
+/** The est. legend, worded for what the result actually holds: plain rule estimates (no database match),
+ *  split CH₂ halves (around a predicted mean, which may well have one), or both. */
+function ruleEstimateLegend(methods: ResultMethodSummary): string {
+  const meanings = [
+    ...(methods.hasUnsplitRules ? ["≈ / est. = rule-estimated shift with no database match."] : []),
+    ...(methods.hasSplit
+      ? [
+          `≈ / est. on a ${SPLIT_HALF_METHOD_LABELS.gnn} or ${SPLIT_HALF_METHOD_LABELS.hose} row = one half of a diastereotopic CH₂ pair, ` +
+            "placed at the predicted mean ± half a rule-of-thumb gap. The mean is the GNN prediction or HOSE lookup named (its tier, " +
+            "reference match and comparison follow \"mean\" in the Confidence column); the split is a rule estimate."
+        ]
+      : [])
+  ];
+  return `${meanings.join(" ")} Spectrum labels include est.; linked peaks are muted/italic and exported SVG sticks are dashed. Atom indices are zero-based; ¹H indices identify host atoms.`;
+}
+
+/**
+ * The predicted resonance behind a shown one: for one half of a diastereotopic CH₂ split, the unsplit
+ * resonance it came from (the mean, with the provenance kept in diastereotopicSplit.meanProvenance); for
+ * any other resonance, the resonance itself. The half's own fields describe the rule estimate only.
+ */
+function predictedMean(resonance: NmrResonance): NmrResonance {
+  const split = resonance.diastereotopicSplit;
+  if (!split) return resonance;
+  const {
+    source: _source,
+    method: _method,
+    tier: _tier,
+    evidence: _evidence,
+    reference: _reference,
+    disagreesWithReference: _disagrees,
+    modelDeclines: _declines,
+    uncertainty: _uncertainty,
+    crossCheck: _crossCheck,
+    diastereotopicSplit: _split,
+    ...rest
+  } = resonance;
+  return { ...rest, ...split.meanProvenance, deltaPpm: split.meanPpm };
+}
+
+/** Every predicted resonance once: the two halves of a split pair give their shared mean once. */
+function predictedMeans(resonances: readonly NmrResonance[]): NmrResonance[] {
+  const seen = new Set<string>();
+  return resonances.flatMap((resonance) => {
+    const split = resonance.diastereotopicSplit;
+    if (!split) return [resonance];
+    const key = `${resonance.nucleus}:${resonance.atomRefs.map((ref) => ref.sourceAtomIndex).join(",")}:${split.meanPpm}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [predictedMean(resonance)];
+  });
+}
+
+/** The Method cell of a split half: a rule estimate, named by what predicted its mean. */
+function splitHalfMethod(mean: NmrResonance): string {
+  if (isRuleEstimated(mean)) return SPLIT_HALF_METHOD_LABELS.rule;
+  if (mean.method === "GNN prediction" || mean.evidence?.method === "gnn") return SPLIT_HALF_METHOD_LABELS.gnn;
+  if (mean.method === "HOSE lookup" || mean.evidence?.method === "hose-fragment") return SPLIT_HALF_METHOD_LABELS.hose;
+  return SPLIT_HALF_METHOD_LABELS.unknown;
+}
+
 function distinctNuclei(result: NmrPredictionResult): NmrNucleus[] {
   const seen = new Set<NmrNucleus>();
   for (const resonance of result.resonances) {
@@ -202,7 +270,14 @@ interface ResultMethodSummary {
   fixture: boolean;
   hasGnn: boolean;
   hasHose: boolean;
+  /** Any rule estimate shown, split halves included. */
   hasRules: boolean;
+  /** A rule estimate that is not a split half (no database match behind it). */
+  hasUnsplitRules: boolean;
+  /** One or more diastereotopic CH₂ split halves. */
+  hasSplit: boolean;
+  /** A split pair whose predicted mean is itself a rule estimate (no database match behind it). */
+  hasRuleMeans: boolean;
   empty: boolean;
 }
 
@@ -210,12 +285,18 @@ function isGnnPrediction(resonance: NmrResonance): boolean {
   return resonance.method === "GNN prediction";
 }
 
+/** What the result's shifts came from. A split pair counts by its predicted mean (GNN or HOSE) and,
+ *  separately, as a rule estimate. */
 function resultMethodSummary(result: NmrPredictionResult): ResultMethodSummary {
+  const means = predictedMeans(result.resonances);
   return {
     fixture: result.backend.method === "fixture-fragment",
-    hasGnn: result.resonances.some(isGnnPrediction),
-    hasHose: result.resonances.some((resonance) => resonance.evidence?.method === "hose-fragment"),
+    hasGnn: means.some(isGnnPrediction),
+    hasHose: means.some((resonance) => resonance.evidence?.method === "hose-fragment"),
     hasRules: result.resonances.some(isRuleEstimated),
+    hasUnsplitRules: result.resonances.some((resonance) => isRuleEstimated(resonance) && !resonance.diastereotopicSplit),
+    hasSplit: result.resonances.some((resonance) => resonance.diastereotopicSplit !== undefined),
+    hasRuleMeans: result.resonances.some((resonance) => resonance.diastereotopicSplit !== undefined && isRuleEstimated(predictedMean(resonance))),
     empty: result.resonances.length === 0
   };
 }
@@ -234,7 +315,9 @@ function resultDisclaimer(result: NmrPredictionResult, methods: ResultMethodSumm
 
 function nonFluorineDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary): string {
   const note = hoseDisclaimer(result, methods);
-  return methods.hasGnn ? `${GNN_NOTE} ${note}` : note;
+  const splitNote = methods.hasRuleMeans ? `${SPLIT_NOTE} ${RULE_MEAN_SPLIT_NOTE}` : SPLIT_NOTE;
+  const withSplit = methods.hasSplit ? `${note} ${splitNote}` : note;
+  return methods.hasGnn ? `${GNN_NOTE} ${withSplit}` : withSplit;
 }
 
 /** Whether ¹⁹F was part of this result: a ¹⁹F shift, the ¹⁹F table or model, or a ¹⁹F notice. */
@@ -251,14 +334,19 @@ function involvesFluorine(result: NmrPredictionResult): boolean {
 }
 
 function hoseDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary): string {
-  if (methods.hasGnn && !methods.hasHose && !methods.hasRules &&
+  // Split halves are described by SPLIT_NOTE; here only their predicted means count (as GNN, HOSE or,
+  // for a mean that is itself a rule estimate, as a rule-estimated shift).
+  const ruleShifts = methods.hasUnsplitRules || methods.hasRuleMeans;
+  if (methods.hasGnn && !methods.hasHose && !ruleShifts &&
       result.resonances.every((resonance) => resonance.nucleus !== "31P")) {
-    return "Every shown shift is a GNN prediction.";
+    return methods.hasSplit
+      ? "Every predicted shift (the mean of each split CH₂ pair included) is a GNN prediction."
+      : "Every shown shift is a GNN prediction.";
   }
   if (result.resonances.some((resonance) => resonance.nucleus === "31P")) {
     const note = "³¹P shifts use HOSE reference statistics. Confidence reflects the matched sphere and reference population.";
     if (result.resonances.every((resonance) => resonance.nucleus === "31P")) return note;
-    return `${methods.hasRules ? MIXED_METHOD_NOTE : EXPERIMENTAL_NOTE} ${note}`;
+    return `${ruleShifts ? MIXED_METHOD_NOTE : EXPERIMENTAL_NOTE} ${note}`;
   }
   if (methods.empty && result.warnings.some((warning) =>
     warning.code === NmrWarningCodes.PhosphorusDatabaseNotInstalled || warning.details?.nucleus === "31P"
@@ -267,10 +355,17 @@ function hoseDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummar
   }
   if (methods.empty) return NO_RESULT_NOTE;
   if (methods.fixture) return SYNTHETIC_DISCLAIMER;
-  if (methods.hasHose && methods.hasRules) return MIXED_METHOD_NOTE;
-  if (methods.hasRules) return RULE_ONLY_NOTE;
+  if (methods.hasHose && ruleShifts) return MIXED_METHOD_NOTE;
+  // A GNN shift's HOSE reference is evidence behind its tier, so a HOSE match did contribute.
+  if (ruleShifts && gnnHoseReference(result)) return RULE_WITH_GNN_REFERENCE_NOTE;
+  if (ruleShifts) return RULE_ONLY_NOTE;
   if (methods.hasHose || result.backend.method === "hose-fragment") return EXPERIMENTAL_NOTE;
   return OTHER_METHOD_NOTE;
+}
+
+/** Whether a GNN-predicted shift (a split pair counting by its mean) carries a HOSE reference value. */
+function gnnHoseReference(result: NmrPredictionResult): boolean {
+  return predictedMeans(result.resonances).some((resonance) => isGnnPrediction(resonance) && resonance.reference !== undefined);
 }
 
 function resultMethodLabel(result: NmrPredictionResult, methods: ResultMethodSummary): string {
@@ -325,10 +420,14 @@ function linkedFigureSection(result: NmrPredictionResult, methods: ResultMethodS
     }
     // Expose every chemically applicable HOSE/increment pair to the figure. `disagrees` controls
     // interpretation only; it never gates the user's access to an available table calculation.
-    if (gnnComparison) {
-      if (resonance.reference) peak.alternativePpm = resonance.reference.deltaPpm;
-    } else if (resonance.crossCheck) {
-      peak.alternativePpm = resonance.crossCheck.incrementPpm;
+    // A split half carries none: the comparison value belongs to the pair's mean, and the host would
+    // draw it once per half, with that half's couplings. The table gives it with the mean.
+    if (!resonance.diastereotopicSplit) {
+      if (gnnComparison) {
+        if (resonance.reference) peak.alternativePpm = resonance.reference.deltaPpm;
+      } else if (resonance.crossCheck) {
+        peak.alternativePpm = resonance.crossCheck.incrementPpm;
+      }
     }
     const couplings = resonance.multiplet?.couplings ?? [];
     const components = deuteriumMultipletComponents(resonance);
@@ -357,7 +456,8 @@ function linkedFigureSection(result: NmrPredictionResult, methods: ResultMethodS
   const section: PluginLinkedFigureSection = {
     kind: "linkedFigure",
     title: `Predicted ${nucleusLabel(nucleus)} NMR${nucleus === "19F" ? " (CF3 only)" : ""}`,
-    caption: figureCaption(methods, nucleus) + (result.resonances.some(hasDeuteriumCoupling)
+    caption: figureCaption(methods, nucleus) + (methods.hasSplit && nucleus === "1H" ? splitCaption(result, gnnComparison) : "") +
+      (result.resonances.some(hasDeuteriumCoupling)
       ? HD_ESTIMATE_CAPTION_SENTENCE
       : ""),
     spectrum: {
@@ -431,6 +531,18 @@ export function depictionAtomLabel(atom: NmrStructureAtom): string | undefined {
   return label;
 }
 
+const SPLIT_CAPTION_SENTENCE =
+  " Each diastereotopic CH₂ is drawn as two est. peaks: a rule-of-thumb split around its predicted shift, not a prediction.";
+const SPLIT_COMPARISON_CAPTION_SENTENCE =
+  " A split pair's comparison value belongs to its predicted shift, so it is not drawn beside either half; the table gives it with the predicted shift, after \"mean\" in the Confidence column.";
+
+/** The split sentence of the figure caption; it also says where a split pair's comparison value went. */
+function splitCaption(result: NmrPredictionResult, gnnComparison: boolean): string {
+  const compared = predictedMeans(result.resonances.filter((resonance) => resonance.diastereotopicSplit))
+    .some((mean) => (gnnComparison ? mean.reference : mean.crossCheck) !== undefined);
+  return compared ? SPLIT_CAPTION_SENTENCE + SPLIT_COMPARISON_CAPTION_SENTENCE : SPLIT_CAPTION_SENTENCE;
+}
+
 function figureCaption(methods: ResultMethodSummary, nucleus: NmrNucleus): string {
   const interaction =
     (nucleus === "31P"
@@ -442,7 +554,7 @@ function figureCaption(methods: ResultMethodSummary, nucleus: NmrNucleus): strin
     "Scroll to zoom, drag to pan; hover a peak to highlight its atoms.";
   if (methods.fixture) return `Synthetic fixture spectrum. ${interaction}`;
   if (methods.hasGnn) {
-    return `GNN-predicted spectrum${methods.hasHose || methods.hasRules ? "; HOSE lookup values where the GNN declined" : ""}. ` +
+    return `GNN-predicted spectrum${methods.hasHose || methods.hasUnsplitRules ? "; HOSE lookup values where the GNN declined" : ""}. ` +
       `Peak shading follows the GNN tier; "Show both" adds the HOSE lookup value where one exists. ${interaction}`;
   }
   if (methods.hasHose && methods.hasRules) {
@@ -473,7 +585,9 @@ function spectrumDomain(nucleus: NmrNucleus, shifts: readonly number[]): { min: 
 function resonanceTable(result: NmrPredictionResult): PluginPanelSection {
   // Results that carry method labels (every result of the GNN-first predictor) show them in their own
   // column; older session data and the fixture have none, so their layout is unchanged.
-  const labeled = result.resonances.some((resonance) => resonance.method !== undefined);
+  // A split half always shows its method (a rule estimate named by its mean), so any split shows the
+  // column, even when the predictor (e.g. the bare HOSE lookup) labels no resonance.
+  const labeled = result.resonances.some((resonance) => resonance.diastereotopicSplit !== undefined || resonance.method !== undefined);
   const rows = [...result.resonances]
     .sort((a, b) => b.deltaPpm - a.deltaPpm)
     .map((resonance) => {
@@ -481,7 +595,7 @@ function resonanceTable(result: NmrPredictionResult): PluginPanelSection {
       return [
         nucleusLabel(resonance.nucleus),
         `${estimated ? "≈" : ""}${resonance.deltaPpm.toFixed(2)}`,
-        ...(labeled ? [resonance.method ?? "—"] : []),
+        ...(labeled ? [resonance.diastereotopicSplit ? splitHalfMethod(predictedMean(resonance)) : resonance.method ?? "—"] : []),
         String(resonance.equivalentNuclei ?? 1),
         resonance.multiplet?.label ?? "—",
         formatCouplings(resonance),
@@ -581,6 +695,10 @@ function confidenceLabel(resonance: NmrResonance): string {
 /** Confidence label plus every paired increment value. The table always shows both numbers
  * transparently; `disagrees` controls notice emphasis, not whether the second opinion is visible. */
 function confidenceCell(resonance: NmrResonance): string {
+  if (resonance.diastereotopicSplit) {
+    // The half is a rule estimate; the predicted mean keeps its own tier and comparison.
+    return `${RULE_ESTIMATE_MARKER} · mean ${confidenceCell(predictedMean(resonance))}`;
+  }
   if (isGnnPrediction(resonance)) {
     // The GNN tier, then the HOSE lookup value for the same atoms: both numbers are always shown.
     const tier = resonance.tier ?? "—";
@@ -758,7 +876,9 @@ function measuredAccuracyRows(
  * this section prevents a displayed additive value from inheriting database provenance by accident. */
 function estimateProvenanceSections(result: NmrPredictionResult): PluginPanelSection[] {
   const estimates = new Map<string, { id: string; version: string; method: string }>();
-  for (const resonance of result.resonances) {
+  // Shown resonances (split halves carry the split estimator) and the predicted means behind split
+  // halves (whose increment cross-check estimator lives in meanProvenance).
+  for (const resonance of [...result.resonances, ...predictedMeans(result.resonances)]) {
     for (const estimator of [resonance.evidence?.estimator, resonance.crossCheck?.estimator]) {
       if (!estimator) continue;
       estimates.set(`${estimator.id}@${estimator.version}:${estimator.method}`, estimator);
@@ -795,7 +915,7 @@ function noticeSections(result: NmrPredictionResult): PluginPanelSection[] {
 }
 
 function incrementEligibilitySummary(result: NmrPredictionResult): string | undefined {
-  const highDispersionCount = result.resonances.filter(
+  const highDispersionCount = predictedMeans(result.resonances).filter(
     (resonance) => resonance.crossCheck?.reason === "high-dispersion"
   ).length;
   if (highDispersionCount === 0) return undefined;
@@ -806,7 +926,8 @@ function incrementEligibilitySummary(result: NmrPredictionResult): string | unde
 /** Plain-language method comparison for the report's Notices area. Only paired, applicable
  * HOSE/increment values participate; unmatched rule estimates have no HOSE value to compare against. */
 function incrementAgreementSummary(result: NmrPredictionResult): string | undefined {
-  const hoseResonances = result.resonances.filter(
+  // A split pair is compared once, by its predicted mean and that mean's own cross-check.
+  const hoseResonances = predictedMeans(result.resonances).filter(
     (resonance) => resonance.nucleus === "1H" && resonance.evidence?.method === "hose-fragment"
   );
   if (hoseResonances.length === 0) return undefined;
