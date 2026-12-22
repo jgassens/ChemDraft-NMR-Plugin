@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import type { PluginSelectedMolecule } from "@chemdraft/plugin-api";
 
 import { applyMetalProximityTiers, SEPARATE_RING_NOTICE } from "../application/metalProximity";
-import { normalizeStructure } from "../application/normalizeStructure";
+import { AMINE_NOTICE, normalizeStructure } from "../application/normalizeStructure";
 import { applyDiastereotopicSplit } from "../application/predictSelectedStructure";
 import type {
   ChemicalStructureInput,
@@ -700,5 +700,313 @@ describe("aromatic (type 4) ring bonds on a metal-bound donor", () => {
     const { molecule } = normalizeStructure(aromaticRingMolfile("[Pt]P(C)c1ccccc1"));
     const [phosphorus] = atomsLabeled(molecule, "P");
     expect(molecule.getImplicitHydrogens(phosphorus!)).toBe(0);
+  });
+});
+
+/** A V2000 molfile written as the app writes one: plain bonds, charges in `M  CHG`. Atoms are
+ *  [element, x, y]; bonds are [first, second, type] with 1-based atom numbers. */
+function v2000(atoms: [string, number, number][], bonds: [number, number, number][], charges: [number, number][] = []): ChemicalStructureInput {
+  const pad = (value: number | string, width = 3): string => String(value).padStart(width);
+  const lines = ["", "  test", "", `${pad(atoms.length)}${pad(bonds.length)}  0  0  0  0  0  0  0  0999 V2000`];
+  for (const [element, x, y] of atoms) {
+    lines.push(`${pad(x.toFixed(4), 10)}${pad(y.toFixed(4), 10)}    0.0000 ${element.padEnd(3)} 0  0  0  0  0  0  0  0  0  0  0  0`);
+  }
+  for (const [first, second, type] of bonds) lines.push(`${pad(first)}${pad(second)}${pad(type)}  0  0  0  0`);
+  if (charges.length > 0) lines.push(`M  CHG${pad(charges.length)}${charges.map(([atom, charge]) => ` ${pad(atom)} ${pad(charge)}`).join("")}`);
+  lines.push("M  END");
+  return { format: "molfile-v2000", value: lines.join("\n") };
+}
+
+interface RingDrawing {
+  /** Bond types around each ring, from its first carbon. */
+  orders?: number[];
+  /** Type of every metal-carbon bond. */
+  metalBond?: number;
+  /** 1-based ring-carbon numbers carrying a drawn hydrogen atom. */
+  drawnHydrogens?: number[];
+  /** 1-based ring-carbon numbers carrying a methyl. */
+  methylOn?: number[];
+  charges?: [number, number][];
+  /** Carbons per ring and number of rings (5 and 2: ferrocene; 6 and 1: an arene). */
+  size?: number;
+  rings?: number;
+  metal?: string;
+  extraOnMetal?: string[];
+}
+
+/** Ferrocene (or an arene complex) with a bond from the metal (atom 1) to every ring carbon (atoms 2…). */
+function sandwich({
+  orders = [2, 1, 2, 1, 1], metalBond = 1, drawnHydrogens = [], methylOn = [], charges = [],
+  size = 5, rings = 2, metal = "Fe", extraOnMetal = []
+}: RingDrawing = {}): ChemicalStructureInput {
+  const atoms: [string, number, number][] = [[metal, 0, 0]];
+  const bonds: [number, number, number][] = [];
+  const carbons: number[] = [];
+  for (let ring = 0; ring < rings; ring += 1) {
+    const first = atoms.length + 1;
+    for (let index = 0; index < size; index += 1) {
+      const angle = (2 * Math.PI * index) / size;
+      atoms.push(["C", Math.cos(angle), Math.sin(angle) * 0.4 + (ring === 0 ? 1.5 : -1.5)]);
+      carbons.push(first + index);
+    }
+    for (let index = 0; index < size; index += 1) bonds.push([first + index, first + ((index + 1) % size), orders[index]]);
+    for (let index = 0; index < size; index += 1) bonds.push([1, first + index, metalBond]);
+  }
+  for (const label of extraOnMetal) {
+    atoms.push([label, 1.5, atoms.length * 0.1]);
+    bonds.push([1, atoms.length, 1]);
+  }
+  for (const carbon of carbons) {
+    const isMethylated = methylOn.includes(carbon);
+    if (!drawnHydrogens.includes(carbon) && !isMethylated) continue;
+    const [, x, y] = atoms[carbon - 1];
+    atoms.push([isMethylated ? "C" : "H", x * 1.6, y * 1.3]);
+    bonds.push([carbon, atoms.length, 1]);
+  }
+  return v2000(atoms, bonds, charges);
+}
+
+/** Ring carbons (atoms 2…) of a sandwich drawing, as 0-based indices. */
+const ringCarbons = (count: number): number[] => Array.from({ length: count }, (_, index) => index + 1);
+
+/** The hydrogens the ¹H lookup and the GNN features see on `atoms`, from the normalized structure. */
+function protonsOn(structure: ChemicalStructureInput, atoms: readonly number[]): { lookup: number; features: number; classes: number[][] } {
+  const { molecule } = normalizeStructure(structure);
+  const stripped = molecule.getCompactCopy();
+  stripped.removeExplicitHydrogens();
+  stripped.ensureHelperArrays(OCL.Molecule.cHelperNeighbours);
+  const classes = prepareProductionLookup(molecule, 4).protonClasses
+    .filter((members) => members.some((atom) => atoms.includes(atom))).map((members) => [...members]);
+  const lookup = classes.flat().reduce((sum, atom) => sum + stripped.getImplicitHydrogens(atom), 0);
+  const features = featurizeMolecule(molecule);
+  const hydrogens = GNN_ATOM_FEATURE_NAMES.indexOf("totalHydrogens/4");
+  const featureTotal = atoms.reduce((sum, atom) => sum + features.atoms[features.heavyAtomIndexMap.indexOf(atom)][hydrogens] * 4, 0);
+  return { lookup, features: Math.round(featureTotal), classes };
+}
+
+describe("a π ring drawn with a plain bond from the metal to each carbon", () => {
+  it("ferrocene with alternating or all-single ring bonds: 10 ring H in one set of ¹H environments", () => {
+    for (const orders of [[2, 1, 2, 1, 1], [1, 1, 1, 1, 1]]) {
+      const structure = sandwich({ orders });
+      const protons = protonsOn(structure, ringCarbons(10));
+      expect(protons.lookup).toBe(10);
+      expect(protons.features).toBe(10);
+      expect(protons.classes.flat().sort((a, b) => a - b)).toEqual(ringCarbons(10));
+      const { molecule } = normalizeStructure(structure);
+      for (const atom of ringCarbons(10)) expect(molecule.getAllHydrogens(atom)).toBe(1);
+    }
+  });
+
+  it("counts drawn hydrogens once: still 10 H with some or all drawn, and the picture keeps the drawn atoms", async () => {
+    // Drawn on the first ring only (atoms 2–6), and on both rings.
+    for (const [drawn, atoms] of [[[2, 3, 4, 5, 6], 16], [[2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 21]] as const) {
+      const structure = sandwich({ drawnHydrogens: [...drawn] });
+      expect(protonsOn(structure, ringCarbons(10))).toMatchObject({ lookup: 10, features: 10 });
+      const { molecule, normalized } = normalizeStructure(structure);
+      for (const atom of ringCarbons(10)) expect(molecule.getAllHydrogens(atom)).toBe(1);
+      const raw = parsed(structure);
+      expect(raw.getAllAtoms()).toBe(atoms);
+      expect(normalized.providerAtomCount).toBe(atoms);
+      const result = await hose.predict(request(structure, ["1H"]));
+      expect(result.depiction).toEqual(buildStructureDepiction(raw));
+    }
+  });
+
+  it("monosubstituted ferrocene: 9 ring H, none on the substituted carbon", () => {
+    const structure = sandwich({ methylOn: [2] });
+    expect(protonsOn(structure, ringCarbons(10))).toMatchObject({ lookup: 9, features: 9 });
+    const { molecule } = normalizeStructure(structure);
+    expect(molecule.getAllHydrogens(1)).toBe(0);
+    expect(molecule.getAllHydrogens(11)).toBe(3);
+  });
+
+  it("an arene on ruthenium (six Ru–C bonds): benzene's 6 H", () => {
+    const structure = sandwich({ metal: "Ru", size: 6, rings: 1, orders: [2, 1, 2, 1, 2, 1], extraOnMetal: ["Cl", "Cl"] });
+    expect(protonsOn(structure, ringCarbons(6))).toMatchObject({ lookup: 6, features: 6 });
+  });
+
+  it("ferrocene drawn as Fe²⁺ and two Cp⁻: 10 ring H, the charges as drawn", () => {
+    // The fifth carbon of each ring (atoms 6 and 11) is the carbanion of C1=CC=C[C-]1.
+    const charges: [number, number][] = [[1, 2], [6, -1], [11, -1]];
+    const structure = sandwich({ charges });
+    expect(protonsOn(structure, ringCarbons(10))).toMatchObject({ lookup: 10, features: 10 });
+    const { molecule, normalized } = normalizeStructure(structure);
+    expect([0, 5, 10].map((atom) => molecule.getAtomCharge(atom))).toEqual([2, -1, -1]);
+    expect(normalized.warnings.find((warning) => warning.code === NmrWarningCodes.ChargedStructure)?.atomIndices).toEqual([0, 5, 10]);
+  });
+
+  it("gives the ring signals the lowest tier, with atom numbers, picture and warnings as drawn", async () => {
+    const structure = sandwich();
+    const { molecule, normalized } = normalizeStructure(structure);
+    const raw = parsed(structure);
+    const classes = prepareProductionLookup(molecule, 4).protonClasses.filter((members) => members.some((atom) => atom > 0));
+    const ref = (atom: number, element: string) => ({ sourceAtomIndex: atom, element, equivalentCount: 1 });
+    const result: NmrPredictionResult = {
+      schemaVersion: "1", sourceFingerprint: "fp", backend: { id: "t", version: "1", method: "gnn" }, generatedAt: "t", warnings: [],
+      resonances: classes.flatMap((members, index) => [
+        { id: `h${index}`, nucleus: "1H" as const, deltaPpm: 4.1, method: "GNN prediction", tier: "high" as const, flags: [],
+          equivalentNuclei: members.reduce((sum, atom) => sum + molecule.getAllHydrogens(atom), 0), atomRefs: members.map((atom) => ref(atom, "C")) },
+        { id: `c${index}`, nucleus: "13C" as const, deltaPpm: 68, method: "GNN prediction", tier: "high" as const, flags: [],
+          atomRefs: members.map((atom) => ref(atom, "C")) }
+      ])
+    };
+    const capped = applyMetalProximityTiers(result, molecule);
+    expect(capped.resonances.every((resonance) => resonance.tier === "low" && resonance.flags.includes(NEAR_METAL_FLAG))).toBe(true);
+    const protons = capped.resonances.filter((resonance) => resonance.nucleus === "1H");
+    expect(protons.reduce((sum, resonance) => sum + (resonance.equivalentNuclei ?? 0), 0)).toBe(10);
+    // Same atoms and numbering as the drawing; the metal notice points at the iron.
+    expect(molecule.getAllAtoms()).toBe(raw.getAllAtoms());
+    for (let atom = 0; atom < raw.getAllAtoms(); atom += 1) expect(molecule.getAtomLabel(atom)).toBe(raw.getAtomLabel(atom));
+    expect(normalized.warnings.find((warning) => warning.code === NmrWarningCodes.UnsupportedElement)?.atomIndices).toEqual([0]);
+    expect((await gnn.predict(request(structure, ["1H"]))).depiction).toEqual(buildStructureDepiction(raw));
+  }, 60_000);
+
+  const UNCHANGED: [string, ChemicalStructureInput][] = [
+    ["an iron σ-phenyl", plainMolfile("Cl[Fe](Cl)c1ccccc1")],
+    ["a platinum ethylene", v2000([["Pt", 0, 0], ["C", -0.7, 1], ["C", 0.7, 1], ["Cl", -1, -1], ["Cl", 1, -1]],
+      [[2, 3, 2], [1, 2, 1], [1, 3, 1], [1, 4, 1], [1, 5, 1]])],
+    ["an allyl chain on Pd", v2000([["Pd", 0, 0], ["C", -1, 1], ["C", 0, 1.5], ["C", 1, 1], ["Cl", 0, -1]],
+      [[2, 3, 2], [3, 4, 1], [1, 2, 1], [1, 3, 1], [1, 4, 1], [1, 5, 1]])],
+    ["two ring carbons on Pd", v2000(
+      [["Pd", 0, 0], ...Array.from({ length: 6 }, (_, index): [string, number, number] => ["C", Math.cos(index), 2 + Math.sin(index)])],
+      [[2, 3, 2], [3, 4, 1], [4, 5, 2], [5, 6, 1], [6, 7, 2], [7, 2, 1], [1, 2, 1], [1, 3, 1]])],
+    ["a pyrrolyl ring bonded through all five atoms", v2000(
+      [["Fe", 0, 0], ["N", 1, 1], ["C", 0.3, 1.9], ["C", -0.8, 1.6], ["C", -0.8, 0.4], ["C", 0.3, 0.1], ["Cl", 1.5, -1]],
+      [[2, 3, 1], [3, 4, 2], [4, 5, 1], [5, 6, 2], [6, 2, 1], [1, 2, 1], [1, 3, 1], [1, 4, 1], [1, 5, 1], [1, 6, 1], [1, 7, 1]])],
+    ["ferrocene with coordination bonds (type 9)", sandwich({ metalBond: 9 })],
+    ["cyclopentadiene drawn unattached beside iron", v2000(
+      [["Fe", 3, 0], ["C", 1, 0], ["C", 0.3, -0.9], ["C", -0.8, -0.6], ["C", -0.8, 0.6], ["C", 0.3, 0.9]],
+      [[2, 3, 2], [3, 4, 1], [4, 5, 2], [5, 6, 1], [6, 2, 1]])]
+  ];
+  for (const [name, structure] of UNCHANGED) {
+    it(`leaves ${name} exactly as parsed`, () => expectAsParsed(structure));
+  }
+
+  it("leaves a molecule without a metal byte-identical", () => {
+    for (const structure of [sandwich({ metal: "C", rings: 1 }), plainMolfile("Cc1ccccc1"), plainMolfile("C1=CCC=C1")]) {
+      const { molecule, drawnMolecule } = normalizeStructure(structure);
+      expect(drawnMolecule).toBeUndefined();
+      expect(molecule.toMolfile()).toBe(parsed(structure).toMolfile());
+      expect(new OCL.Canonizer(molecule).getIDCode()).toBe(new OCL.Canonizer(parsed(structure)).getIDCode());
+    }
+  });
+});
+
+describe("π rings on a metal: two metals, large rings, clusters, cages and radicals", () => {
+  const hydrogensOn = (structure: ChemicalStructureInput, atoms: readonly number[]): number[] => {
+    const { molecule } = normalizeStructure(structure);
+    return atoms.map((atom) => molecule.getAllHydrogens(atom));
+  };
+  /** A ring of `size` carbons (atoms first…) with the given ring bond types. */
+  const ring = (first: number, size: number, orders: number[]): [number, number, number][] =>
+    Array.from({ length: size }, (_, index) => [first + index, first + ((index + 1) % size), orders[index % orders.length]]);
+  const ringAtoms = (size: number, y = 0): [string, number, number][] =>
+    Array.from({ length: size }, (_, index) => ["C", Math.cos((2 * Math.PI * index) / size), y + Math.sin((2 * Math.PI * index) / size)]);
+
+  it("benzene between two iron atoms, all six carbons bonded to both: 6 H", () => {
+    const atoms: [string, number, number][] = [["Fe", 0, 2], ["Fe", 0, -2], ...ringAtoms(6), ["Cl", 1, 3], ["Cl", 1, -3]];
+    const bonds = [...ring(3, 6, [2, 1]), ...[1, 2].flatMap((metal) => Array.from({ length: 6 }, (_, index): [number, number, number] => [metal, 3 + index, 1])),
+      [1, 9, 1], [2, 10, 1]] as [number, number, number][];
+    const structure = v2000(atoms, bonds);
+    expect(hydrogensOn(structure, [2, 3, 4, 5, 6, 7])).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(protonsOn(structure, [2, 3, 4, 5, 6, 7])).toMatchObject({ lookup: 6, features: 6 });
+  });
+
+  it("ferrocenyl σ-bound to CpRu(CO)2: no H on the Ru-bound ferrocene carbon, 9 ferrocene ring H, 5 on the Ru ring", () => {
+    // Fe (1) on both Cp rings (2–6, 7–11); Ru (12) on its Cp (13–17), two CO (18=19, 20=21) and by
+    // one bond to carbon 2 of the first ferrocene ring.
+    const atoms: [string, number, number][] = [["Fe", 0, 0], ...ringAtoms(5, 1.5), ...ringAtoms(5, -1.5),
+      ["Ru", 3, 2], ...ringAtoms(5, 4).map(([element, x, y]): [string, number, number] => [element, x + 3, y]),
+      ["C", 4, 1], ["O", 4.8, 0.4], ["C", 2.5, 0.8], ["O", 2.2, 0]];
+    const bonds = [
+      ...ring(2, 5, [2, 1, 2, 1, 1]), ...ring(7, 5, [2, 1, 2, 1, 1]), ...ring(13, 5, [2, 1, 2, 1, 1]),
+      ...Array.from({ length: 10 }, (_, index): [number, number, number] => [1, 2 + index, 1]),
+      ...Array.from({ length: 5 }, (_, index): [number, number, number] => [12, 13 + index, 1]),
+      [12, 18, 1], [18, 19, 3], [12, 20, 1], [20, 21, 3], [12, 2, 1]
+    ] as [number, number, number][];
+    const structure = v2000(atoms, bonds);
+    const ferrocene = ringCarbons(10);
+    const ruRing = [12, 13, 14, 15, 16];
+    const sum = (values: number[]): number => values.reduce((total, value) => total + value, 0);
+    expect(hydrogensOn(structure, [1])).toEqual([0]);
+    expect(sum(hydrogensOn(structure, ferrocene))).toBe(9);
+    expect(hydrogensOn(structure, ruRing)).toEqual([1, 1, 1, 1, 1]);
+  });
+
+  it("cyclooctatetraene with alternating bonds, iron on 3, 5 or 8 neighboring carbons: 8 H", () => {
+    for (const bound of [3, 5, 8]) {
+      const atoms: [string, number, number][] = [["Fe", 0, 3], ...ringAtoms(8), ["Cl", 1, 4]];
+      const bonds = [...ring(2, 8, [2, 1]), ...Array.from({ length: bound }, (_, index): [number, number, number] => [1, 2 + index, 1]), [1, 10, 1]] as [number, number, number][];
+      expect(hydrogensOn(v2000(atoms, bonds), ringCarbons(8))).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+    }
+  });
+
+  it("ferrocene-like Cp on one metal of a dense metal cluster, metal bonds before or after the ring bonds: 5 H", () => {
+    const metals = 7;
+    const atoms: [string, number, number][] = [
+      ...Array.from({ length: metals }, (_, index): [string, number, number] => ["Fe", Math.cos(index), Math.sin(index)]), ...ringAtoms(5, 3)];
+    const cluster: [number, number, number][] = [];
+    for (let first = 1; first <= metals; first += 1) for (let second = first + 1; second <= metals; second += 1) cluster.push([first, second, 1]);
+    const cp = ring(metals + 1, 5, [2, 1, 2, 1, 1]);
+    const metalCarbon = Array.from({ length: 5 }, (_, index): [number, number, number] => [1, metals + 1 + index, 1]);
+    const carbons = Array.from({ length: 5 }, (_, index) => metals + index);
+    for (const bonds of [[...cluster, ...metalCarbon, ...cp], [...cluster, ...cp, ...metalCarbon]]) {
+      expect(hydrogensOn(v2000(atoms, bonds), carbons)).toEqual([1, 1, 1, 1, 1]);
+    }
+  });
+
+  it("leaves cubane with iron σ-bound on three corners of one face exactly as parsed", () => {
+    const corners: [string, number, number][] = [["C", 0, 0], ["C", 1, 0], ["C", 1, 1], ["C", 0, 1], ["C", 0.4, 0.3], ["C", 1.4, 0.3], ["C", 1.4, 1.3], ["C", 0.4, 1.3]];
+    const structure = v2000([["Fe", 0.5, -1], ...corners, ["Cl", 0.5, -2]], [
+      ...ring(2, 4, [1]), ...ring(6, 4, [1]), [2, 6, 1], [3, 7, 1], [4, 8, 1], [5, 9, 1], [1, 2, 1], [1, 3, 1], [1, 4, 1], [1, 10, 1]
+    ]);
+    expectAsParsed(structure);
+    expect(hydrogensOn(structure, ringCarbons(8))).toEqual([0, 0, 0, 1, 1, 1, 1, 1]);
+  });
+
+  it("keeps a drawn radical on a ring carbon and still gives the other ring carbons their hydrogens", () => {
+    // Atom 6 (0-based 5) is the carbon between the two single ring bonds of the first ring.
+    const plain = sandwich();
+    const structure = { ...plain, value: plain.value.replace("M  END", "M  RAD  1   6   2\nM  END") };
+    const raw = parsed(structure);
+    expect(raw.getAtomRadical(5)).toBe(OCL.Molecule.cAtomRadicalStateD);
+    const { molecule } = normalizeStructure(structure);
+    expect(molecule.getAtomRadical(5)).toBe(OCL.Molecule.cAtomRadicalStateD);
+    expect(molecule.getAtomAbnormalValence(5)).toBe(raw.getAtomAbnormalValence(5));
+    expect(hydrogensOn(structure, ringCarbons(10))).toEqual([1, 1, 1, 1, raw.getAllHydrogens(5), 1, 1, 1, 1, 1]);
+  });
+});
+
+describe("the notice for an amine on a metal", () => {
+  const notices = (structure: ChemicalStructureInput): string[] =>
+    normalizeStructure(structure).normalized.warnings.map((warning) => warning.message);
+  const count = (structure: ChemicalStructureInput): number =>
+    notices(structure).join(" ").split(AMINE_NOTICE).length - 1;
+
+  it("adds the sentence once for R2NH- and NH3-type nitrogen with a plain bond to platinum", () => {
+    for (const smiles of ["CN(C)[Pt](Cl)Cl", "N[Pt](Cl)(Cl)N", "CN[Pt](Cl)Cl"]) {
+      expect(count(plainMolfile(smiles))).toBe(1);
+      expect(notices(plainMolfile(smiles))).toContain(
+        `This predictor was not trained on Pt compounds. Signals near Pt are less reliable. ${AMINE_NOTICE}`
+      );
+    }
+  });
+
+  it("does not add it for drawn hydrogens, pyridine, a tertiary amine or a structure without a metal", () => {
+    const structures = [
+      // H3N–PtCl2–NH3 and Me2NH–PtCl2 with every N–H drawn as an atom.
+      v2000([["Pt", 0, 0], ["Cl", 0, 1], ["Cl", 0, -1], ["N", -1, 0], ["N", 1, 0],
+        ["H", -1.5, 0.8], ["H", -1.8, 0], ["H", -1.5, -0.8], ["H", 1.5, 0.8], ["H", 1.8, 0], ["H", 1.5, -0.8]],
+      [[1, 2, 1], [1, 3, 1], [1, 4, 1], [1, 5, 1], [4, 6, 1], [4, 7, 1], [4, 8, 1], [5, 9, 1], [5, 10, 1], [5, 11, 1]]),
+      v2000([["Pt", 0, 0], ["Cl", 0, 1], ["Cl", 0, -1], ["N", -1, 0], ["C", -1.5, 0.8], ["C", -1.5, -0.8], ["H", -1.9, 0]],
+        [[1, 2, 1], [1, 3, 1], [1, 4, 1], [4, 5, 1], [4, 6, 1], [4, 7, 1]]),
+      plainMolfile("C1=CC=CC=N1[Pt](Cl)Cl"),
+      aromaticRingMolfile("[Pt](Cl)(Cl)N1=CC=CC=C1"),
+      plainMolfile("CN(C)(C)[Pt](Cl)Cl"),
+      plainMolfile("CNC"),
+      plainMolfile("N")
+    ];
+    expect(parsed(structures[0]).getAllAtoms()).toBe(11);
+    for (const structure of structures) expect(count(structure)).toBe(0);
   });
 });

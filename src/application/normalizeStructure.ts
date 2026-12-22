@@ -170,8 +170,31 @@ function unsupportedElementMessage(molecule: OCL.Molecule, elements: readonly st
   const metals = [...new Set(metalAtoms.map((atom) => molecule.getAtomLabel(atom)))].sort();
   const others = elements.filter((element) => !metals.includes(element));
   const list = joinElementList(metals);
-  const metalSentence = `${METAL_NOTICE_PREFIX}${list} compounds. Signals near ${list} are less reliable.`;
+  const amine = metalBoundAmine(molecule) ? ` ${AMINE_NOTICE}` : "";
+  const metalSentence = `${METAL_NOTICE_PREFIX}${list} compounds. Signals near ${list} are less reliable.${amine}`;
   return others.length > 0 ? `${metalSentence} ${general(others)}` : metalSentence;
+}
+
+export const AMINE_NOTICE = "Hydrogens on an amine bound to the metal may be missing; draw them as atoms to include them.";
+
+/**
+ * A plain and a dative metal-nitrogen bond arrive alike, so NH3 or R2NH on a metal may have lost a
+ * hydrogen. True when a neutral, non-radical nitrogen outside an aromatic ring has a plain bond to a
+ * metal, only single bonds, and exactly 2 for its non-metal neighbors plus its hydrogens.
+ */
+function metalBoundAmine(molecule: OCL.Molecule): boolean {
+  return collectAtoms(molecule, (atom) => {
+    if (molecule.getAtomicNo(atom) !== 7 || molecule.getAtomCharge(atom) !== 0 || molecule.isAromaticAtom(atom) ||
+      molecule.getAtomRadical(atom) !== OCL.Molecule.cAtomRadicalStateNone) return false;
+    let metalBonds = 0;
+    for (let connection = 0; connection < molecule.getAllConnAtoms(atom); connection += 1) {
+      const bond = molecule.getConnBond(atom, connection);
+      if (molecule.getBondOrder(bond) !== 1 || molecule.isDelocalizedBond(bond)) return false;
+      if (isMetalAtomicNumber(molecule.getAtomicNo(molecule.getConnAtom(atom, connection)))) metalBonds += 1;
+    }
+    // All bonds are single: non-metal bonds (drawn hydrogens included) plus implicit hydrogens.
+    return metalBonds > 0 && molecule.getAllConnAtoms(atom) - metalBonds + molecule.getImplicitHydrogens(atom) === 2;
+  }).length > 0;
 }
 
 /** Valences a neutral donor atom may have, lowest first (P, As, Sb; S, Se, Te). */
@@ -198,6 +221,8 @@ const DONOR_VALENCES: ReadonlyMap<number, readonly number[]> = new Map([
  * atom, but as part of its fixed count instead of an atom: OpenChemLib's removal of drawn hydrogens
  * (done on every lookup and feature copy) raises a set valence by one per removed hydrogen. Drawn
  * hydrogens are the last atoms, so no heavy atom is renumbered.
+ *
+ * Carbons of a π ring drawn with a plain bond to the metal get their hydrogens back (`addPiRingCarbons`).
  */
 export function normalizeMetalLigands(molecule: OCL.Molecule): void {
   molecule.ensureHelperArrays(OCL.Molecule.cHelperNeighbours);
@@ -224,6 +249,7 @@ export function normalizeMetalLigands(molecule: OCL.Molecule): void {
     counts.set(atom, drawn.length + needed);
     drawnHydrogens.push(...drawn);
   }
+  addPiRingCarbons(molecule, counts);
   if (counts.size === 0) return;
 
   if (drawnHydrogens.length > 0) {
@@ -254,6 +280,59 @@ export function normalizeMetalLigands(molecule: OCL.Molecule): void {
     }
   }
   molecule.ensureHelperArrays(OCL.Molecule.cHelperRings);
+}
+
+/**
+ * A π ring drawn with a plain bond from the metal to each carbon (ferrocene, an arene on Ru, a
+ * cyclooctatetraene on Fe). Rings are those of the structure with every metal bond cut, of any size.
+ * A run is three or more atoms joined by ring bonds, each with a plain single bond to the same metal
+ * and two or more ring neighbors; a run with a hetero atom (pyrrolyl bonded through N) is left as
+ * parsed. Those metal bonds use up no valence: a run carbon with exactly two heavy non-metal
+ * neighbors gets the hydrogens it has as drawn without its bonds to its own runs' metals (same charge
+ * and ring bond orders), at most one. A substituted or sp3 cage carbon, a drawn hydrogen (OpenChemLib
+ * keeps it), a radical or a set valence leaves that carbon as parsed, not the rest of its run.
+ */
+function addPiRingCarbons(molecule: OCL.Molecule, counts: Map<number, number>): void {
+  const isMetal = (atom: number): boolean => isMetalAtomicNumber(molecule.getAtomicNo(atom));
+  const neighbors = (mol: OCL.Molecule, atom: number, count: number): number[] =>
+    Array.from({ length: count }, (_, connection) => mol.getConnAtom(atom, connection));
+  // A copy whose `cut` bonds are type 9 bonds, which OpenChemLib counts as no neighbor and no ring bond.
+  const withCut = (cut: (first: number, second: number) => boolean): OCL.Molecule => {
+    const copy = new OCL.Molecule(0, 0);
+    molecule.copyMolecule(copy);
+    for (let bond = 0; bond < molecule.getAllBonds(); bond += 1) {
+      const [first, second] = [molecule.getBondAtom(0, bond), molecule.getBondAtom(1, bond)];
+      if (cut(first, second) || cut(second, first)) copy.setBondType(bond, OCL.Molecule.cBondTypeMetalLigand);
+    }
+    copy.ensureHelperArrays(OCL.Molecule.cHelperRings);
+    return copy;
+  };
+  const organic = withCut((first) => isMetal(first));
+  const heavy = (atom: number): number[] => neighbors(organic, atom, organic.getConnAtoms(atom));
+  const ringNeighbors = (atom: number): number[] => heavy(atom).filter((other) => organic.isRingBond(organic.getBond(atom, other)));
+  const runs: { metal: number; run: number[] }[] = [];
+  for (let metal = 0; metal < molecule.getAtoms(); metal += 1) {
+    const bound = new Set(isMetal(metal) ? neighbors(molecule, metal, molecule.getAllConnAtoms(metal)).filter((atom) =>
+      molecule.getBondOrder(molecule.getBond(atom, metal)) === 1 && ringNeighbors(atom).length >= 2) : []);
+    for (const start of bound) {
+      const run = [start];
+      bound.delete(start);
+      for (const atom of run) for (const next of ringNeighbors(atom)) if (bound.delete(next)) run.push(next);
+      if (run.length >= 3 && run.every((atom) => molecule.getAtomicNo(atom) === 6)) runs.push({ metal, run });
+    }
+  }
+  if (runs.length === 0) return;
+  const members = new Set(runs.flatMap(({ run }) => run));
+  // Only the bonds that made a run: a run carbon σ-bound to another run's metal keeps that bond.
+  const runBonds = new Set(runs.flatMap(({ metal, run }) => run.map((atom) => `${atom}:${metal}`)));
+  const free = withCut((first, second) => runBonds.has(`${first}:${second}`));
+  for (const carbon of members) {
+    if (heavy(carbon).length !== 2 || molecule.getAtomAbnormalValence(carbon) !== -1 ||
+      molecule.getAtomRadical(carbon) !== OCL.Molecule.cAtomRadicalStateNone ||
+      molecule.getAllConnAtoms(carbon) !== molecule.getConnAtoms(carbon)) continue; // a drawn hydrogen
+    const count = Math.min(1, free.getAllHydrogens(carbon));
+    if (count > molecule.getImplicitHydrogens(carbon)) counts.set(carbon, count);
+  }
 }
 
 function collectAtoms(molecule: OCL.Molecule, predicate: (atom: number) => boolean): number[] {

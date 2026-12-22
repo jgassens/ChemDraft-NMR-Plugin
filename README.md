@@ -220,7 +220,7 @@ count, so a salt such as sodium benzoate is predicted exactly as before. The rul
   value. At 4 or 5 bonds they are at most medium. ³¹P and ¹⁹F signals follow the same
   distances. A ligand drawn unattached beside the metal (a separate fragment with an
   unsaturated ring and no metal of its own, such as p-cymene or benzene beside a
-  ruthenium fragment) gets the lowest tier for all its signals, and the notice adds: "A
+  ruthenium fragment) gets the lowest tier for all its signals, and the notice adds: "An
   unsaturated ring drawn next to the metal but not bonded to it is predicted as a free molecule."
   This step runs after the GNN and HOSE tiers. It never raises a tier, and it changes no
   value. A HOSE lookup value whose tier it lowered carries that tier in `tier`; a rule
@@ -239,12 +239,27 @@ count, so a salt such as sodium benzoate is predicted exactly as before. The rul
   (`[P+]–[Pt-]`) and an atom whose valence the user set are predicted as drawn. The
   diastereotopic CH₂ split uses the same hydrogen counts. The user's structure, the
   structure picture and its bond orders are not changed.
+- **Rings bonded to a metal.** When three or more neighboring ring carbons each have a
+  plain single bond to the same metal (ferrocene, an arene on ruthenium, cyclooctatetraene
+  on iron), those bonds use up no valence. Rings are found with every metal bond cut, so
+  ring size, a second metal on the same ring and a metal cluster do not matter. Each such
+  carbon with two ring neighbors and no substituent keeps the hydrogens it has as drawn
+  without its bonds to those metals (same charge and ring bond orders), at most one. A
+  carbon with a substituent, three ring neighbors (an sp³ cage carbon), a drawn hydrogen or
+  a drawn radical is left as drawn; the other carbons of its ring are still handled. One
+  or two carbons on a metal, chains, a ring bonded to the metal through a hetero atom
+  (pyrrolyl through N), type 9 bonds and a ring drawn beside the metal are left as before.
 - **Dative bonds.** A complex written with dative bonds (SMILES `->`, molfile bond type 9)
   is taken as OpenChemLib parses it: no invented hydrogen. For the phosphine complexes the
   tests cover, the ¹H and ¹³C signals match those of the plain drawing, but the shifts can
   differ a little, and a ³¹P match can differ. Other structures with dative bonds are taken as drawn.
 - **Report.** A signal whose tier this step lowered says "near a metal" in its
   confidence, and the model's tier rules add the rules next to a metal.
+- **Known limitations.** A plain and a dashed (dative) metal–nitrogen bond arrive alike,
+  so NH₃ or R₂NH drawn on a metal can lose one hydrogen; nitrogen hydrogen counts are not
+  changed. When a neutral nitrogen with only single bonds, outside an aromatic ring, has a
+  plain bond to a metal and two other bonds or hydrogens, the notice adds: "Hydrogens on
+  an amine bound to the metal may be missing; draw them as atoms to include them."
 
 The ³¹P and ¹H/¹³C HOSE tables were built with OpenChemLib's invented hydrogen in the
 codes of metal-bound donors. They are not rebuilt, so a metal-bound phosphorus can
