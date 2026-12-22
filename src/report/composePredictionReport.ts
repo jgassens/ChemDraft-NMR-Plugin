@@ -36,6 +36,7 @@ import {
   SPLIT_HALF_METHOD_LABELS
 } from "./labels";
 import { NmrWarningCodes } from "../domain/warnings";
+import { METAL_NOTICE_PREFIX, NEAR_METAL_FLAG } from "../domain/metals";
 import { deuteriumMultipletComponents, hasDeuteriumCoupling } from "./deuteriumMultiplet";
 
 const PANEL_TITLE = "NMR Prediction";
@@ -666,14 +667,18 @@ function confidenceTier(resonance: NmrResonance): ConfidenceTier {
   if (sphere === undefined || n === undefined) {
     return "unknown";
   }
-  if (sphere <= 1 || n < CONFIDENCE_MIN_POPULATION) {
-    return "low";
-  }
-  if (sphere >= CONFIDENCE_HIGH_SPHERE && n >= CONFIDENCE_HIGH_POPULATION) {
-    return "high";
-  }
-  return "medium";
+  const matchTier: ConfidenceTier =
+    sphere <= 1 || n < CONFIDENCE_MIN_POPULATION ? "low"
+    : sphere >= CONFIDENCE_HIGH_SPHERE && n >= CONFIDENCE_HIGH_POPULATION ? "high"
+    : "medium";
+  // A HOSE value carries a tier of its own only where it can be lower than the match tier (next to a
+  // metal) or equal to it (¹⁹F); the lower of the two is shown, so a tier is never raised.
+  return resonance.tier !== undefined && TIER_ORDER.indexOf(resonance.tier) < TIER_ORDER.indexOf(matchTier)
+    ? resonance.tier
+    : matchTier;
 }
+
+const TIER_ORDER: readonly ConfidenceTier[] = ["low", "medium", "high"];
 
 /**
  * Per-peak confidence label carrying its own basis (sphere depth + n) so the number is self-explaining:
@@ -689,7 +694,22 @@ function confidenceLabel(resonance: NmrResonance): string {
     return "—";
   }
   const { matchedSphere, sampleCount } = resonance.evidence ?? {};
-  return `${tier} · s${matchedSphere}, n=${sampleCount}`;
+  return `${tier}${nearMetal(resonance)} · s${matchedSphere}, n=${sampleCount}`;
+}
+
+/** The basis of a tier the step next to a metal lowered (application/metalProximity.ts). */
+function nearMetal(resonance: NmrResonance): string {
+  return resonance.flags.includes(NEAR_METAL_FLAG) ? " · near a metal" : "";
+}
+
+/** The tier rules next to a metal, added to the model's tier text only for a structure with a metal. */
+function metalTierText(result: NmrPredictionResult): string {
+  const hasMetal = result.warnings.some(
+    (warning) => warning.code === NmrWarningCodes.UnsupportedElement && warning.message.startsWith(METAL_NOTICE_PREFIX)
+  );
+  return hasMetal
+    ? " Near a metal, a separate step then lowers these tiers: within 3 bonds of the metal a signal is low, at 4 or 5 bonds at most medium, and an unsaturated ring drawn beside the metal but not bonded to it is low. Its confidence then says \"near a metal\"."
+    : "";
 }
 
 /** Confidence label plus every paired increment value. The table always shows both numbers
@@ -706,7 +726,7 @@ function confidenceCell(resonance: NmrResonance): string {
     const lookup = reference
       ? ` · HOSE ${reference.deltaPpm.toFixed(2)} (s${reference.matchedSphere}, n=${reference.sampleCount})`
       : " · no HOSE match";
-    return `${tier}${resonance.disagreesWithReference ? " · model and reference lookup disagree" : ""}${lookup}`;
+    return `${tier}${nearMetal(resonance)}${resonance.disagreesWithReference ? " · model and reference lookup disagree" : ""}${lookup}`;
   }
   const base = confidenceLabel(resonance);
   const declined = resonance.modelDeclines?.length ? ` · GNN declined (${resonance.modelDeclines.join(", ")})` : "";
@@ -721,7 +741,7 @@ function modelSections(result: NmrPredictionResult): PluginPanelSection[] {
   const { model, fluorineModel } = result.backend;
   return [model, fluorineModel].flatMap((entry) => {
     if (!entry) return [];
-    return entry.id === F19_MODEL_RELEASE.id ? fluorineModelSections(entry, result) : gnnModelSections(entry);
+    return entry.id === F19_MODEL_RELEASE.id ? fluorineModelSections(entry, result) : gnnModelSections(entry, result);
   });
 }
 
@@ -759,14 +779,15 @@ function fluorineModelSections(model: NmrPredictionModel, result: NmrPredictionR
         "medium: a sphere 1–2 HOSE match agrees within the band, or there is no HOSE match and the atoms and their neighbors are well represented in the training data. " +
         "low: the GNN and the HOSE lookup disagree beyond the band (both values are shown, never averaged), or the atoms are in the training domain only by the minimum counts. " +
         "Where the GNN declines (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead with its own tier; with no HOSE value, no shift is shown. " +
-        "These figures and tiers apply to CF3 groups only."
+        "These figures and tiers apply to CF3 groups only." +
+        metalTierText(result)
     }
   ];
 }
 
 /** The ¹H/¹³C GNN model: identity, training data and its license, the tier rules, and the measured
  *  test-set error, always next to the partition it was measured on (ABSTENTION.md section 5). */
-function gnnModelSections(model: NmrPredictionModel): PluginPanelSection[] {
+function gnnModelSections(model: NmrPredictionModel, result: NmrPredictionResult): PluginPanelSection[] {
   const rows = [
     { label: "Model", value: `${model.id} ${model.version} (graph neural network, ONNX)` },
     { label: "Training data", value: model.trainingData },
@@ -793,7 +814,8 @@ function gnnModelSections(model: NmrPredictionModel): PluginPanelSection[] {
         `high: a HOSE match at sphere 3 or deeper agrees with the GNN within the agreement band (${bands}). ` +
         "medium: a sphere 1–2 HOSE match agrees within the band, or there is no HOSE match and the atom and its neighbors are well represented in the training data. " +
         "low: the GNN and the HOSE lookup disagree beyond the band (both values are shown, never averaged), or the atom is in the training domain only by the minimum counts. " +
-        "Where the GNN declines an atom (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead; with no HOSE value, no shift is shown."
+        "Where the GNN declines an atom (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead; with no HOSE value, no shift is shown." +
+        metalTierText(result)
     }
   ];
 }

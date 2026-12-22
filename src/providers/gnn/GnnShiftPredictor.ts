@@ -42,6 +42,7 @@ import { NmrError, NmrErrorCodes } from "../../domain/errors";
 import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../../domain/warnings";
 import { nucleusLabel } from "../../domain/nucleusLabel";
 import { normalizeStructure } from "../../application/normalizeStructure";
+import { applyMetalProximityTiers } from "../../application/metalProximity";
 import { computeMultiplet } from "../ocl/coupling";
 import { MAX_SPHERES } from "../ocl/environmentCode";
 import { protonCount } from "../ocl/hydrogenIsotopes";
@@ -143,8 +144,11 @@ export class GnnShiftPredictor implements NmrPredictor {
 
   async predict(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
     throwIfAborted(signal);
-    if (request.nuclei.includes("19F")) return this.predictWithFluorine(request, signal);
-    return this.predictHoseAndGnn(request, signal);
+    // Each path lowers tiers next to a metal on the molecule it parsed (application/metalProximity.ts);
+    // the HOSE engine's own result is lowered already.
+    return request.nuclei.includes("19F")
+      ? this.predictWithFluorine(request, signal)
+      : this.predictHoseAndGnn(request, signal);
   }
 
   /**
@@ -180,7 +184,7 @@ export class GnnShiftPredictor implements NmrPredictor {
     );
     const gnnShown = fluorine.resonances.some((resonance) => resonance.method === GNN_METHOD_LABEL);
     if (others.length > 0) {
-      return {
+      return applyMetalProximityTiers({
         ...base,
         backend: {
           ...base.backend,
@@ -190,10 +194,10 @@ export class GnnShiftPredictor implements NmrPredictor {
         },
         resonances,
         warnings: [...base.warnings, ...fluorine.warnings]
-      };
+      }, molecule);
     }
     const { version, ...database } = fluorine.database;
-    return {
+    return applyMetalProximityTiers({
       ...base,
       backend: {
         id: GNN_HOSE_BACKEND_ID,
@@ -204,7 +208,7 @@ export class GnnShiftPredictor implements NmrPredictor {
       },
       resonances,
       warnings: [...base.warnings, ...fluorine.warnings]
-    };
+    }, molecule);
   }
 
   /** ¹H/¹³C (GNN first) and ³¹P (HOSE lookup). Never loads the ¹⁹F model or table. */
@@ -280,7 +284,7 @@ export class GnnShiftPredictor implements NmrPredictor {
     const gnnShippedNuclei = gnnNuclei.filter((nucleus) =>
       resonances.some((resonance) => resonance.nucleus === nucleus && resonance.method === GNN_METHOD_LABEL)
     );
-    return {
+    return applyMetalProximityTiers({
       ...hoseResult,
       backend: {
         ...hoseResult.backend,
@@ -300,7 +304,7 @@ export class GnnShiftPredictor implements NmrPredictor {
       },
       resonances,
       warnings
-    };
+    }, molecule);
   }
 
   private async predictNucleus(

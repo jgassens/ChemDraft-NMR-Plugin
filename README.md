@@ -113,7 +113,8 @@ tree.
   atom is in the domain only by the minimum counts). On a disagreement the GNN value
   is reported with tier low, the warning "model and reference lookup disagree", and
   both values; they are never averaged. Tiers are names, not probabilities. The
-  rules were fixed before the test set was opened. See
+  rules were fixed before the test set was opened. Next to a metal, a separate step
+  lowers tiers further (see "Structures with a metal" below). See
   [GNN shift predictor](docs/gnn-model.md).
 - **OCL-native HOSE lookup** (cross-check and fallback for ¹H/¹³C; the ³¹P
   predictor) — uses OpenChemLib to derive atom environment codes and
@@ -198,6 +199,56 @@ are not modelled. Deuterium caveats keep the analysis status partial even when
 all shifts have database matches. Other isotope labels retain the existing refusal behavior.
 See [deuterated environment matching](docs/deuterated-environments.md) for examples
 and the warning range.
+
+### Structures with a metal
+
+Neither predictor was trained on metal compounds. A structure "has a metal" when it
+contains a metal atom with at least one bond (a dative bond included), or a transition
+metal (d- or f-block) even without a bond. The metalloids B, Si, Ge, As, Sb and Te are
+not metals. A plain counter-ion drawn without a bond (Na⁺, K⁺, Li⁺, Mg²⁺, Ca²⁺) does not
+count, so a salt such as sodium benzoate is predicted exactly as before. The rule is in
+`src/domain/metals.ts`. A structure without a metal is not affected by anything below.
+
+- **Notice.** `NMR_UNSUPPORTED_ELEMENT` reads, for example, "This predictor was not
+  trained on Pt compounds. Signals near Pt are less reliable." and names every metal
+  ("Pd and Pt", "Fe, Pd and Pt"). Other unsupported elements in the same structure keep
+  the general sentence in the same notice. There is one notice per result, never one
+  per signal.
+- **Tiers.** The heavy atom carrying a ¹H or ¹³C signal (for ¹H, the host atom) is
+  measured in bonds from the nearest metal, taking the nearest atom of a class. Within
+  3 bonds the shown tier and the report's confidence are low, whatever method gave the
+  value. At 4 or 5 bonds they are at most medium. ³¹P and ¹⁹F signals follow the same
+  distances. A ligand drawn unattached beside the metal (a separate fragment with an
+  unsaturated ring and no metal of its own, such as p-cymene or benzene beside a
+  ruthenium fragment) gets the lowest tier for all its signals, and the notice adds: "A
+  unsaturated ring drawn next to the metal but not bonded to it is predicted as a free molecule."
+  This step runs after the GNN and HOSE tiers. It never raises a tier, and it changes no
+  value. A HOSE lookup value whose tier it lowered carries that tier in `tier`; a rule
+  estimate claims no tier and is left as it is.
+- **Donor atoms on a metal.** A V2000 molfile has no dative bond, so R₃P or R₂S on a
+  metal arrives with one single bond more than the free ligand, and OpenChemLib would give
+  the donor an invented hydrogen (a ¹H "P–H" or "S–H" that does not exist, and wrong
+  environment codes and model features for its neighbors). A neutral P, As, Sb, S, Se or
+  Te with a plain bond to a metal keeps a hydrogen only where the user drew it (as an
+  atom, or as `[PH]` in SMILES), or where it needs it with one metal bond counted as
+  dative (further metal bonds count as covalent, as in a bridging thiolate). R₂P on a metal
+  gets no hydrogen, because the drawing does not say whether it is a phosphide or HPR₂.
+  O, N and C donors get no invented hydrogen from a plain metal bond and are left as
+  OpenChemLib reads them (an N-heterocyclic carbene carbon drawn with three single bonds
+  keeps the hydrogen OpenChemLib gives it). An atom with a radical mark, a charge-separated drawing
+  (`[P+]–[Pt-]`) and an atom whose valence the user set are predicted as drawn. The
+  diastereotopic CH₂ split uses the same hydrogen counts. The user's structure, the
+  structure picture and its bond orders are not changed.
+- **Dative bonds.** A complex written with dative bonds (SMILES `->`, molfile bond type 9)
+  is taken as OpenChemLib parses it: no invented hydrogen. For the phosphine complexes the
+  tests cover, the ¹H and ¹³C signals match those of the plain drawing, but the shifts can
+  differ a little, and a ³¹P match can differ. Other structures with dative bonds are taken as drawn.
+- **Report.** A signal whose tier this step lowered says "near a metal" in its
+  confidence, and the model's tier rules add the rules next to a metal.
+
+The ³¹P and ¹H/¹³C HOSE tables were built with OpenChemLib's invented hydrogen in the
+codes of metal-bound donors. They are not rebuilt, so a metal-bound phosphorus can
+lose its ³¹P match, while the ligand's own ¹H and ¹³C lookups can now match deeper.
 
 ### Diastereotopic CH₂ split (rule-of-thumb estimate)
 

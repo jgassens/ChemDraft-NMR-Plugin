@@ -67,6 +67,12 @@ When the model is missing, fails its checksum, fails to load, fails at inference
 
 The agreement band is the 90th percentile (nearest rank) of \|GNN − observed\| on non-declined validation atoms, rounded up to 0.05 ppm for ¹H and 0.5 ppm for ¹³C: **0.65 ppm (¹H)** and **4.0 ppm (¹³C)**, as frozen in the experiment's `tuning.json` and `freeze.json`. A rule estimate is not a HOSE match: it neither sets a tier nor counts as a disagreement.
 
+### Next to a metal (after section 3)
+
+The model was not trained on metal compounds. For a structure with a metal (`src/domain/metals.ts`: a metal with at least one bond, or a d- or f-block metal; not a plain counter-ion such as Na⁺), a separate step in `src/application/metalProximity.ts` runs after `gnnTier` and the HOSE match tiers, which are unchanged. It measures the heavy atom carrying each signal (the ¹H host atom) in bonds from the nearest metal, taking the nearest atom of a class. Within 3 bonds the tier is low. At 4 or 5 bonds it is at most medium. All signals of a separate fragment that has an unsaturated ring and no metal of its own (a π ligand drawn unattached beside the metal) are low. The step applies to GNN and HOSE lookup values alike, and to ³¹P and ¹⁹F. It never raises a tier and never changes a value. The unsupported-element notice names the metals ("This predictor was not trained on Pt compounds. Signals near Pt are less reliable.").
+
+Before featurization, a neutral P, As, Sb, S, Se or Te bonded to a metal by a plain bond loses the hydrogen OpenChemLib would invent for it (R₃P or R₂S drawn with single bonds only). Dative metal bonds are taken as parsed. The features of a metal complex therefore no longer carry that hydrogen; see the README, "Structures with a metal".
+
 ### Disagreement (section 4)
 
 When \|GNN − lookup\| exceeds the band, the reported shift is still the GNN value, with tier **low**, the warning `NMR_MODEL_LOOKUP_DISAGREEMENT` ("model and reference lookup disagree"), and both values shown: the table's Confidence cell and the figure's comparison show the HOSE value beside the GNN value. The two are never averaged.

@@ -18,6 +18,7 @@ import { fingerprintStructureInput } from "../../domain/fingerprint";
 import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../../domain/warnings";
 import { nucleusLabel } from "../../domain/nucleusLabel";
 import { normalizeStructure } from "../../application/normalizeStructure";
+import { applyMetalProximityTiers } from "../../application/metalProximity";
 import { computeMultiplet, reportedProtonCouplingHz } from "./coupling";
 import { MAX_SPHERES } from "./environmentCode";
 import { attachedDeuteriumAtoms, isDeuterium, protonCount } from "./hydrogenIsotopes";
@@ -93,7 +94,7 @@ export class OclHosePredictor implements NmrPredictor {
 
   async predict(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
     throwIfAborted(signal);
-    const { molecule, normalized } = normalizeStructure(request.structure);
+    const { molecule, normalized, drawnMolecule } = normalizeStructure(request.structure);
     const maxSpheres = Math.max(
       1,
       ...(request.options.hoseLevels.length ? request.options.hoseLevels : [MAX_SPHERES])
@@ -221,7 +222,9 @@ export class OclHosePredictor implements NmrPredictor {
       ? referenceDatabase(primary)
       : { version: this.database.provenance.version, dataVersion: undefined };
 
-    return {
+    // Next to a metal, tiers are lowered by distance (a separate step; a structure without a metal
+    // gets this object unchanged).
+    return applyMetalProximityTiers({
       schemaVersion: "1",
       sourceFingerprint: request.sourceFingerprint || fingerprintStructureInput(request.structure),
       backend: {
@@ -235,8 +238,9 @@ export class OclHosePredictor implements NmrPredictor {
       resonances,
       warnings,
       generatedAt: this.now(),
-      depiction: buildStructureDepiction(molecule)
-    };
+      // The picture is the structure as drawn (dative bonds and hydrogen counts as parsed).
+      depiction: buildStructureDepiction(drawnMolecule ?? molecule)
+    }, molecule);
   }
 }
 
