@@ -72,6 +72,24 @@ fallback; its model weights are separately-tracked data:
   the test gate; they are not a source of these files.
   [NMRexp](https://doi.org/10.5281/zenodo.17296666) · [Dataset paper](https://doi.org/10.1038/s41597-025-06245-5) · [Attribution and license text](src/providers/gnn/model-19F/NMREXP_LICENSE.md)
 
+- **Typical shift values** (`src/providers/typical/typical-shifts.json`; not yet used
+  by any prediction) — summary values only (per nucleus and kind of atom: counts,
+  medians and 5%/95% points; per nucleus the 1%/99% points of all values), no
+  structures. Each source's values stay under their own key and license:
+  **NMRexp** by Wang, Jun-Jie and Zhu, Rong (Zenodo, DOI 10.5281/zenodo.17296666;
+  dataset paper Wang, J.-J., Jin, Y., Zhi, C.-Y. et al., Scientific Data 12, 1954
+  (2025), DOI 10.1038/s41597-025-06245-5), under
+  [**CC BY 4.0**](https://creativecommons.org/licenses/by/4.0/), the ¹⁹F main source;
+  **Ilm-NMR-P31 v3.0** (DOI 10.5281/zenodo.20762603, **CC BY 4.0**; BSD-3-Clause,
+  copyright (c) 2026 Robert Geitner, for the GitHub copy), the ³¹P main source; and
+  **NMRShiftDB2** (nmrshiftdb2 Database License, ODbL-derived), the ¹H/¹³C source and
+  the second ¹⁹F/³¹P source. Changes were made: the NMRexp ¹⁹F rows were cleaned as
+  for the ¹⁹F model and its in-source test rows left out, and all shifts were
+  summarized per kind of atom. Not endorsed by the dataset creators; offered as-is.
+  Three hand-set lines (`src/providers/typical/handSetShifts.ts`: CO on a metal,
+  hydrogen on a metal) come from no data set.
+  [Method](docs/typical-shifts.md) · [Attribution and license text](src/providers/typical/TYPICAL_SHIFTS_LICENSE.md)
+
 Two lookup providers ship, with separately-tracked data:
 
 - **Fixture provider** (`providers/fixture/fixtureDatabase.ts`) — **ChemDraft-owned

@@ -27,6 +27,11 @@ https://creativecommons.org/licenses/by/4.0/
 aggregated HOSE environment shift statistics. The table holds no structures and no
 original records. It is not endorsed by the dataset authors.
 
+The same records are also the main source of the ³¹P typical shift values in
+`src/providers/typical/typical-shifts.json`: their assigned shifts were summarized per kind of
+phosphorus atom into counts, medians and percentiles (summary values only, under the key
+`ilm-nmr-p31`, CC BY 4.0). See `src/providers/typical/TYPICAL_SHIFTS_LICENSE.md`.
+
 ## BSD-3-Clause (GitHub copy of Ilm-NMR-P31)
 
 BSD 3-Clause License

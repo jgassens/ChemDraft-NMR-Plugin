@@ -50,5 +50,14 @@ open-source-software terms apply.
 | Upstream license | nmrshiftdb2 Database License (derived from ODbL) — https://nmrshiftdb.nmr.uni-koeln.de/nmrshiftdbhtml/nmrshiftdb2datalicense.txt |
 | Modifications | Training-partition records of a Murcko-scaffold split → plugin-computed atom and bond features → per-atom GNN regression (experiment run nmrexp-02). `domain.json` holds per-element and per-charge-state training atom counts and a size percentile. No structures are stored. |
 
+## Typical shift values (also NMRShiftDB2-derived, in part)
+
+`src/providers/typical/typical-shifts.json` holds, under the key `nmrshiftdb2`, summary values of
+NMRShiftDB2 assignments: for each nucleus and kind of atom the count, median and 5% and 95%
+points, and for each nucleus the 1% to 99% points of all values (¹H and ¹³C; second source for
+¹⁹F and ³¹P). No structures are stored. Those values are offered under the same nmrshiftdb2
+Database License. The file's NMRexp and Ilm-NMR-P31 values are under CC BY 4.0; see
+`src/providers/typical/TYPICAL_SHIFTS_LICENSE.md`.
+
 To ship a purely permissive/attribution-only alternative, swap in a CC BY 4.0
 corpus such as NMRexp (see ADR-0014); the engine is unchanged.

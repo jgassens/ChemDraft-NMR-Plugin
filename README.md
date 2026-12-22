@@ -446,6 +446,14 @@ reports chemical shifts and leaves solvent effects and ³¹P splitting unmodeled
   structures are included. NMRShiftDB2 was used only as the test gate and
   is not a source of these files.
   [Attribution and license text](src/providers/gnn/model-19F/NMREXP_LICENSE.md)
+- The typical shift values (`src/providers/typical/typical-shifts.json`, not yet used by any
+  prediction) are summary values only (counts, medians, percentiles; no structures) from
+  **NMRexp** (Wang and Zhu, [10.5281/zenodo.17296666](https://doi.org/10.5281/zenodo.17296666),
+  [**CC BY 4.0**](https://creativecommons.org/licenses/by/4.0/); the ¹⁹F main source, in-source
+  test rows left out), **Ilm-NMR-P31 v3.0** (CC BY 4.0; the ³¹P main source) and **NMRShiftDB2**
+  (nmrshiftdb2 Database License; ¹H, ¹³C and the second ¹⁹F/³¹P source), each source's values
+  under its own license. Three lines are hand-set (CO and hydrogen on a metal).
+  [Method](docs/typical-shifts.md) · [Attribution and license text](src/providers/typical/TYPICAL_SHIFTS_LICENSE.md)
 - The fixture provider's values are **synthetic**, labeled as such everywhere.
 - Coverage is intentionally narrow. Applicable coarse estimates are marked partial
   and include per-resonance `source: "rule-estimate"`, estimator ID, version, and
@@ -475,11 +483,13 @@ src/
 ├── application/       normalization, selection mapping, status, the command
 ├── providers/         gnn/ (default ¹H/¹³C GNN, featurizer, ONNX runtime, decline/tier rules;
 │                      f19/ and model-19F/: the ¹⁹F CF3-only GNN and its NMRexp HOSE table),
-│                      ocl/ (HOSE lookup: NMRShiftDB2 and Ilm-NMR-P31), fixture/ (synthetic)
+│                      ocl/ (HOSE lookup: NMRShiftDB2 and Ilm-NMR-P31), fixture/ (synthetic),
+│                      typical/ (typical shift values per kind of atom; not yet used)
 ├── worker/            protocol, core handler, entry, client
 └── report/            declarative panel composition + stick-spectrum SVG
 scripts/build-database.ts   compile NMReDATA/SDF exports into bundled databases
 scripts/gnn-worker-parity.ts  prove worker-path GNN feature parity on an experiment extraction
+scripts/typical-shifts.ts   build the typical shift values (docs/typical-shifts.md)
 tools/                      vendored packaging tool (plugin-package + boundary/gate checks)
 vendor/                     vendored SDK tarballs (ADR-0031)
 ```

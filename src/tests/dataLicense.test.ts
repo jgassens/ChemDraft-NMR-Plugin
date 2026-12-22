@@ -14,6 +14,13 @@ import { nmrPredictorManifest } from "../manifest";
 import { F19_DATA_CREDIT, F19_DATA_FILES, F19_DATA_LICENSE_ENTRY, F19_NOTICE_FILE } from "../providers/gnn/modelRelease";
 import bundledPhosphorusDatabase from "../providers/ocl/ilm-nmr-p31.database.json";
 import { OclHosePredictor } from "../providers/ocl/OclHosePredictor";
+import {
+  ILM_TYPICAL_SHIFTS_ADDITION,
+  NMRSHIFTDB2_TYPICAL_SHIFTS_ADDITION,
+  TYPICAL_SHIFTS_DATA_FILE,
+  TYPICAL_SHIFTS_DATA_LICENSE_ENTRY,
+  TYPICAL_SHIFTS_NOTICE_FILE
+} from "../providers/typical/dataLicense";
 import { composePredictionReport } from "../report/composePredictionReport";
 import { describePackageArtifact } from "./packageArtifact";
 
@@ -46,7 +53,7 @@ function temporaryPackage() {
 function expectPackagedNotices(zipPath: string): void {
   const unpack = (file: string) => execFileSync("unzip", ["-p", zipPath, file], { encoding: "utf8" });
   expect(JSON.parse(unpack("package.json")).dataLicenses).toEqual(packageJson.dataLicenses);
-  for (const file of [noticeFile, phosphorusNoticeFile, F19_NOTICE_FILE, "THIRD_PARTY_NOTICES.md"]) {
+  for (const file of [noticeFile, phosphorusNoticeFile, F19_NOTICE_FILE, TYPICAL_SHIFTS_NOTICE_FILE, "THIRD_PARTY_NOTICES.md"]) {
     expect(unpack(file)).toBe(readFileSync(join(pluginRoot, file), "utf8"));
   }
 }
@@ -111,6 +118,51 @@ describe("NMRexp ¹⁹F credit and license (docs/f19-benchmark.md §9)", () => {
   });
 });
 
+describe("typical shift values: NMRexp, Ilm-NMR-P31 and NMRShiftDB2 credit (docs/typical-shifts.md)", () => {
+  it("declares the typical-shift table in package.json dataLicenses", () => {
+    // Needs the package.json entry: `TYPICAL_SHIFTS_DATA_LICENSE_ENTRY`, verbatim.
+    const entry = (packageJson.dataLicenses as { path?: string }[]).find((item) => item.path === TYPICAL_SHIFTS_DATA_FILE);
+    expect(entry).toEqual(TYPICAL_SHIFTS_DATA_LICENSE_ENTRY);
+  });
+
+  it("extends the NMRShiftDB2 and Ilm-NMR-P31 entries to name the table", () => {
+    const entries = packageJson.dataLicenses as { path?: string; attribution?: string; note?: string }[];
+    expect(entries.find((item) => item.path === datasetPath)?.attribution?.endsWith(NMRSHIFTDB2_TYPICAL_SHIFTS_ADDITION)).toBe(true);
+    expect(entries.find((item) => item.path === phosphorusDatasetPath)?.note?.endsWith(ILM_TYPICAL_SHIFTS_ADDITION)).toBe(true);
+  });
+
+  it("credits NMRexp under CC BY 4.0 with the changes, and keeps each source's license", () => {
+    const { attribution, license, upstream } = TYPICAL_SHIFTS_DATA_LICENSE_ENTRY;
+    for (const text of ["Wang, Jun-Jie and Zhu, Rong", "NMRexp", "10.5281/zenodo.17296666", "Scientific Data 12, 1954 (2025)",
+      "10.1038/s41597-025-06245-5", "CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/", "no structures are included",
+      "10.5281/zenodo.20762603", "Robert Geitner", "nmrshiftdb2 contributors", "Changes were made"]) {
+      expect(attribution).toContain(text);
+    }
+    expect(license).toContain("CC-BY-4.0");
+    expect(license).toContain("nmrshiftdb2 Database License");
+    expect(upstream.map((source) => source.name)).toEqual(["NMRexp", "Ilm-NMR-P31 v3.0", "NMRShiftDB2"]);
+    for (const file of [TYPICAL_SHIFTS_DATA_FILE, TYPICAL_SHIFTS_NOTICE_FILE]) expect(existsSync(join(pluginRoot, file)), file).toBe(true);
+    const notice = readFileSync(join(pluginRoot, TYPICAL_SHIFTS_NOTICE_FILE), "utf8");
+    for (const text of ["Wang, Jun-Jie and Zhu, Rong", "10.5281/zenodo.17296666", "10.1038/s41597-025-06245-5",
+      "https://creativecommons.org/licenses/by/4.0/", "Changes were made", "10.5281/zenodo.20762603", "Robert Geitner",
+      "nmrshiftdb2datalicense.txt", TYPICAL_SHIFTS_DATA_FILE]) {
+      expect(notice).toContain(text);
+    }
+    const thirdParty = readFileSync(join(pluginRoot, "THIRD_PARTY_NOTICES.md"), "utf8");
+    for (const text of [TYPICAL_SHIFTS_DATA_FILE, TYPICAL_SHIFTS_NOTICE_FILE, "Typical shift values"]) expect(thirdParty).toContain(text);
+  });
+
+  it("describes far-out removal as ¹⁹F and ³¹P only, in the notice and the method", () => {
+    const notice = readFileSync(join(pluginRoot, TYPICAL_SHIFTS_NOTICE_FILE), "utf8").replace(/\s+/g, " ");
+    expect(notice).toContain("for ¹⁹F and ³¹P only, far-out values left out of those points");
+    expect(notice).toContain("no ¹H or ¹³C value is left out");
+    const method = readFileSync(join(pluginRoot, "docs/typical-shifts.md"), "utf8").replace(/\s+/g, " ");
+    // The wide and metal-bound values use every source with enough values, not the main source only.
+    expect(method).not.toContain("they use the nucleus's main source only");
+    expect(method).toContain("For ¹³C and ¹H no value is ever dropped");
+  });
+});
+
 describe("bundled database licenses", () => {
   it("declares every bundled data asset in package metadata separately from MIT code", () => {
     expect(packageJson.license).toBe("MIT");
@@ -140,7 +192,8 @@ describe("bundled database licenses", () => {
           }
         ],
         noticeFile: phosphorusNoticeFile,
-        note: "Built from GitHub clacor/Ilm-NMR-P31 @ ead6f914, identical in content to Ilm-NMR-P31 v3.0 on Zenodo (record 20762603, doi:10.5281/zenodo.20762603, series record 8260782, published 2026-06-19, CC BY 4.0). Values were filtered and transformed into aggregated HOSE shift statistics. Redistributed with the author's permission (owner, 2026-11-20)."
+        note: "Built from GitHub clacor/Ilm-NMR-P31 @ ead6f914, identical in content to Ilm-NMR-P31 v3.0 on Zenodo (record 20762603, doi:10.5281/zenodo.20762603, series record 8260782, published 2026-06-19, CC BY 4.0). Values were filtered and transformed into aggregated HOSE shift statistics. Redistributed with the author's permission (owner, 2026-11-20)." +
+          ILM_TYPICAL_SHIFTS_ADDITION
       },
       {
         name: "NMRShiftDB2-derived GNN shift model weights and training-domain counts",
@@ -149,7 +202,8 @@ describe("bundled database licenses", () => {
         license: "nmrshiftdb2 Database License (ODbL-derived)",
         noticeFile
       },
-      (({ attribution: _attribution, url: _url, ...rest }) => rest)(F19_DATA_LICENSE_ENTRY)
+      (({ attribution: _attribution, url: _url, ...rest }) => rest)(F19_DATA_LICENSE_ENTRY),
+      (({ attribution: _attribution, url: _url, ...rest }) => rest)(TYPICAL_SHIFTS_DATA_LICENSE_ENTRY)
     ]);
     for (const file of modelFiles) {
       expect(existsSync(join(pluginRoot, file))).toBe(true);
