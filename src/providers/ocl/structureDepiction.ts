@@ -60,8 +60,9 @@ export function buildStructureDepiction(molecule: OCL.Molecule): NmrStructureDep
  * ordinary explicit hydrogens (which sit at the end of the atom list), so the copy is laid out with
  * `keepHydrogens`, which keeps a drawn N-H as an atom with its bond. The layout is used only if it
  * describes exactly the input's atoms and bonds with the same numbers (element, charge, mass, radical
- * and bond partners equal index by index) and every coordinate is finite; otherwise there is no
- * depiction, because an atom that was removed or renumbered would be a ghost in the drawing.
+ * and bond partners equal index by index, a bond's two ends in either order) and every coordinate is
+ * finite; otherwise there is no depiction, because an atom that was removed or renumbered would be
+ * a ghost in the drawing.
  */
 function layOutCopy(molecule: OCL.Molecule): OCL.Molecule | undefined {
   const atomCount = molecule.getAllAtoms();
@@ -100,12 +101,17 @@ function sameTopology(expected: OCL.Molecule, actual: OCL.Molecule): boolean {
       return false;
     }
   }
+  // A bond must keep its index and order, but its two ends are compared as an unordered pair: when the
+  // layout moves a stereo wedge onto another bond it may write that bond the other way round (the wedge
+  // must start at the stereo center), which is the same bond. Bond list order is still checked index by
+  // index; OpenChemLib's layout was not seen to reorder bonds, and a reordered list is refused.
   for (let bond = 0; bond < expected.getAllBonds(); bond += 1) {
-    if (
-      expected.getBondAtom(0, bond) !== actual.getBondAtom(0, bond) ||
-      expected.getBondAtom(1, bond) !== actual.getBondAtom(1, bond) ||
-      expected.getBondOrder(bond) !== actual.getBondOrder(bond)
-    ) {
+    const from = expected.getBondAtom(0, bond);
+    const to = expected.getBondAtom(1, bond);
+    const actualFrom = actual.getBondAtom(0, bond);
+    const actualTo = actual.getBondAtom(1, bond);
+    const sameEnds = (from === actualFrom && to === actualTo) || (from === actualTo && to === actualFrom);
+    if (!sameEnds || expected.getBondOrder(bond) !== actual.getBondOrder(bond)) {
       return false;
     }
   }

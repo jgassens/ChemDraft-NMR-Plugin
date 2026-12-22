@@ -16,16 +16,19 @@ interface DrawnAtom {
   mass?: number;
 }
 
+/** A drawn single bond: 1-based atom numbers and an optional V2000 stereo code (1 is a wedge). */
+type DrawnBond = readonly [number, number] | readonly [number, number, number];
+
 /** A V2000 molfile in atom-list order with host-style coordinates hundreds of units from the origin
  * (a drawing is a few units wide), so a stray atom at raw input coordinates is easy to detect. */
-function molfile(atoms: readonly DrawnAtom[], bonds: readonly (readonly [number, number])[]): string {
+function molfile(atoms: readonly DrawnAtom[], bonds: readonly DrawnBond[]): string {
   const pad = (value: number | string, width: number) => String(value).padStart(width);
   const lines = ["", "  test", "", `${pad(atoms.length, 3)}${pad(bonds.length, 3)}  0  0  0  0  0  0  0  0999 V2000`];
   for (const atom of atoms) {
     const charge = atom.charge ? ({ 1: 3, 2: 2, 3: 1, [-1]: 5, [-2]: 6, [-3]: 7 } as Record<number, number>)[atom.charge] ?? 0 : 0;
     lines.push(`${atom.x.toFixed(4).padStart(10)}${atom.y.toFixed(4).padStart(10)}${(0).toFixed(4).padStart(10)} ${atom.symbol.padEnd(3)} 0${pad(charge, 3)}  0  0  0  0  0  0  0  0  0  0`);
   }
-  for (const [from, to] of bonds) lines.push(`${pad(from, 3)}${pad(to, 3)}  1  0`);
+  for (const [from, to, stereo = 0] of bonds) lines.push(`${pad(from, 3)}${pad(to, 3)}  1${pad(stereo, 3)}`);
   atoms.forEach((atom, index) => {
     if (atom.mass) lines.push(`M  ISO  1 ${pad(index + 1, 3)} ${pad(atom.mass, 3)}`);
   });
@@ -52,6 +55,17 @@ const middleHydrogenAtoms: DrawnAtom[] = [
   { symbol: "C", x: 503, y: 700.5 }
 ];
 const middleHydrogenBonds = [[1, 3], [3, 4], [4, 5], [4, 2]] as const;
+
+/** CH3-C(Cl)(F)Br with a wedge on the C-CH3 bond (5-1). OpenChemLib's layout moves the wedge to the
+ * C-F bond and writes that bond the other way round, F-C becoming C-F, at the same bond index. */
+const wedgeAtoms: DrawnAtom[] = [
+  { symbol: "C", x: 99, y: 100.2 },
+  { symbol: "Cl", x: 99.85, y: 101.3 },
+  { symbol: "F", x: 101, y: 100.15 },
+  { symbol: "Br", x: 100.25, y: 99 },
+  { symbol: "C", x: 100, y: 100 }
+];
+const wedgeBonds = [[5, 1, 1], [2, 5], [3, 5], [4, 5]] as const;
 
 function parse(text: string): OCL.Molecule {
   return OCL.Molecule.fromMolfile(text);
@@ -280,8 +294,12 @@ describe("a prediction's depiction", () => {
   const predictor = new OclHosePredictor({ now: () => "t" });
   const options = { statistic: "median" as const, hoseLevels: [4, 3, 2, 1], ignoreLabileHydrogens: true };
   const value = molfile(middleHydrogenAtoms, middleHydrogenBonds);
-  const predict = () =>
-    predictor.predict({ structure: { format: "molfile", value }, nuclei: ["13C"], options, sourceFingerprint: "fp" });
+  const predictFrom = (text: string) =>
+    predictor.predict({ structure: { format: "molfile-v2000", value: text }, nuclei: ["13C"], options, sourceFingerprint: "fp" });
+  const predict = () => predictFrom(value);
+  /** The elements bonded to an atom in the drawing, sorted, e.g. ["C", "N"] for the N-CH2. */
+  const neighborElements = (depiction: NmrStructureDepiction, atom: number) =>
+    neighbors(depiction, atom).map((index) => depiction.atoms[index].element).sort();
 
   it("puts every 13C atomRef on a carbon with the right neighbors", async () => {
     const result = await predict();
@@ -303,12 +321,55 @@ describe("a prediction's depiction", () => {
     expect(nitrogenCarbons).toHaveLength(2);
     const methylCarbons = nitrogenCarbons.filter((atom) => neighbors(depiction, atom).length === 1);
     expect(methylCarbons).toHaveLength(1);
+    // Each signal points at its own site, so swapping two signals' atoms fails. By shift: C-CH3
+    // (about 15 ppm) < N-CH3 (about 36) < N-CH2 (about 38 to 45).
+    const signals = [...result.resonances].sort((a, b) => a.deltaPpm - b.deltaPpm);
+    expect(signals).toHaveLength(3);
+    const sites = signals.map((signal) => {
+      expect(signal.atomRefs).toHaveLength(1);
+      return neighborElements(depiction, signal.atomRefs[0].sourceAtomIndex);
+    });
+    expect(sites).toEqual([["C"], ["N"], ["C", "N"]]);
+    // The C-CH3's carbon neighbor is the N-CH2, and the N-CH3 and N-CH2 share the nitrogen.
+    const [ethylMethyl, nitrogenMethyl, methylene] = signals.map((signal) => signal.atomRefs[0].sourceAtomIndex);
+    expect(neighbors(depiction, ethylMethyl)).toEqual([methylene]);
+    expect(neighbors(depiction, nitrogenMethyl)).toEqual([nitrogen]);
+    expect(neighbors(depiction, methylene)).toEqual([ethylMethyl, nitrogen].sort((a, b) => a - b));
+  });
+
+  it("keeps the depiction when the layout writes a wedged bond's ends the other way round", async () => {
+    const wedgeValue = molfile(wedgeAtoms, wedgeBonds);
+    const molecule = parse(wedgeValue);
+    const before = topology(molecule);
+    const direct = buildStructureDepiction(molecule);
+    expectDepictsExactly(molecule, direct);
+    expect(topology(molecule)).toEqual(before);
+
+    const result = await predictFrom(wedgeValue);
+    const depiction = result.depiction!;
+    expectDepictsExactly(molecule, depiction);
+    expect(depiction.atoms).toHaveLength(5);
+    expect(depiction.bonds).toHaveLength(4);
+    expect(depiction.atoms.map((atom) => atom.element).sort()).toEqual(["Br", "C", "C", "Cl", "F"]);
+    // Both 13C peaks keep their atom links: the CH3 (bonded only to the quaternary carbon) and the
+    // quaternary carbon (bonded to Br, C, Cl, F), by shift CH3 < C(Cl)(F)Br.
+    const signals = [...result.resonances].sort((a, b) => a.deltaPpm - b.deltaPpm);
+    expect(signals).toHaveLength(2);
+    const sites = signals.map((signal) => {
+      expect(signal.atomRefs).toHaveLength(1);
+      const atom = signal.atomRefs[0].sourceAtomIndex;
+      expect(depiction.atoms[atom].element).toBe("C");
+      return neighborElements(depiction, atom);
+    });
+    expect(sites).toEqual([["C"], ["Br", "C", "Cl", "F"]]);
+    const [methyl, quaternary] = signals.map((signal) => signal.atomRefs[0].sourceAtomIndex);
+    expect(neighbors(depiction, methyl)).toEqual([quaternary]);
   });
 
   it("still passes the host panel schema through composePredictionReport", async () => {
     const result = await predict();
     const report = composePredictionReport(
-      { objectId: "m1", structureFormat: "molfile", structure: value, sourceFingerprint: "fp" },
+      { objectId: "m1", structureFormat: "molfile-v2000", structure: value, sourceFingerprint: "fp" },
       result
     );
     const parsed = PluginPanelReportSchema.safeParse(report);
