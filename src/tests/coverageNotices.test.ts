@@ -2,6 +2,7 @@
 import type { PluginPanelReport } from "@chemdraft/plugin-api";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { normalizeStructure } from "../application/normalizeStructure";
 import { applyDiastereotopicSplit } from "../application/predictSelectedStructure";
 import { isRuleEstimated, isTypicalEstimated, type NmrNucleus, type NmrPredictionRequest, type NmrPredictionResult, type NmrPredictor, type NmrResonance } from "../domain/contracts";
 import { METAL_BOUND_ESTIMATE_FLAG, NEAR_METAL_FLAG } from "../domain/metals";
@@ -227,6 +228,96 @@ describe.each(MODEL_MODES)("through the worker entry with the models %s", (mode)
       if (bare.noShift) expect(before.resonances).toEqual([]);
     }
   }, 60_000);
+
+  it.each([
+    ["[Na+].[H-]", "Na+ H-", [1]], ["[Li+].[H-]", "Li+ H-", [1]], ["[K+].[H-]", "K+ H-", [1]],
+    ["[Ca+2].[H-].[H-]", "Ca2+ H- H-", [1, 2]], ["[H+].[Cl-]", "H+ Cl-", [0]]
+  ] as const)("%s: one marked estimate per hydrogen drawn without bonds, in every format", async (smiles, name, hydrogens) => {
+    const drawing: Drawing = DRAWINGS[name];
+    const structures = [
+      { format: "smiles", value: smiles },
+      { format: "molfile-v2000", value: molfileOf(drawing) },
+      { format: "molfile-v2000", value: withAtomLineCharges(drawing) }
+    ] as const;
+    for (const structure of structures) {
+      const { molecule } = normalizeStructure(structure);
+      for (const atom of hydrogens) {
+        expect([molecule.getAtomicNo(atom), molecule.getAtomCharge(atom), molecule.getAllHydrogens(atom)]).toEqual([1, drawing.charges![atom], 0]);
+      }
+      const { result, report } = await worker.runReport(structure, "1H");
+      expect(result.resonances.map((resonance) => atomsOf([resonance]))).toEqual(hydrogens.map((atom) => [atom]));
+      expect(count(result.resonances)).toBe(hydrogens.length);
+      for (const resonance of result.resonances) {
+        expect(resonance).toMatchObject({
+          source: "typical-estimate", estimateRule: "nucleus-wide", deltaPpm: 4.26, range: { lowPpm: 1.11, highPpm: 8.47 }, flags: ["typical-estimated"]
+        });
+        expect(resonance.basis).toMatch(/^Too few values for hydrogen drawn without bonds; wide value for any ¹H: median of all /);
+      }
+      expect(readNotices(result.warnings)).toMatchObject({ omitted: [], omittedEnvironments: 0, labileProtons: 0, noShift: false });
+      const { rows, peaks } = reportParts(report, "1H");
+      expect(peaks.map((peak) => [peak.label, peak.atomIndices, peak.intensity]))
+        .toEqual([[`est. 4.3 (1.1 to 8.5)${hydrogens.length > 1 ? ` ×${hydrogens.length}` : ""}`, hydrogens, hydrogens.length]]);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].Confidence).toContain("range 1.1 to 8.5 ppm");
+    }
+  });
+
+  it("[H+].[Cl-]: the legend says the index is the hydrogen atom itself", async () => {
+    const { report } = await worker.runReport({ format: "smiles", value: "[H+].[Cl-]" }, "1H");
+    expect(reportParts(report, "1H").legend).toContain(
+      "¹H indices identify host atoms, but an estimate for a hydride, a hydrogen drawn without bonds, a hydrogen shared between atoms or H₂ identifies the hydrogen atom itself."
+    );
+  });
+
+  it("[Na+].[H-] with valence field 15 (zero valence): one ¹H signal with 1 H on the hydrogen atom", async () => {
+    const drawing: Drawing = DRAWINGS["Na+ H-"];
+    const lines = molfileOf(drawing).split("\n");
+    for (const atom of [0, 1]) lines[4 + atom] = `${lines[4 + atom].slice(0, 48)} 15${lines[4 + atom].slice(51)}`;
+    const structure = { format: "molfile-v2000", value: lines.join("\n") } as const;
+    expect(lines[4].slice(48, 51)).toBe(" 15");
+    const { result } = await worker.runReport(structure, "1H");
+    expect(result.resonances).toHaveLength(1);
+    expect(atomsOf(result.resonances)).toEqual([1]);
+    expect(count(result.resonances)).toBe(1);
+  });
+
+  // The reference is a salt too: a charge anywhere already keeps the rule estimate away.
+  it("[Na+].[H-].CCO: leaves the ethanol signals unchanged", async () => {
+    const signals = async (value: string, offset: number) =>
+      (await worker.runReport({ format: "smiles", value }, "1H")).result.resonances.map(({ id: _id, atomRefs, ...signal }) =>
+        ({ ...signal, atomRefs: atomRefs.map((ref) => ({ ...ref, sourceAtomIndex: ref.sourceAtomIndex - offset })) }));
+    const mixed = await signals("[Na+].[H-].CCO", 2);
+    expect(mixed.filter((signal) => signal.atomRefs[0].sourceAtomIndex >= 0)).toEqual(await signals("[Na+].[Cl-].CCO", 2));
+    expect(mixed.filter((signal) => signal.atomRefs[0].sourceAtomIndex < 0)).toMatchObject([{ source: "typical-estimate", equivalentNuclei: 1 }]);
+  });
+
+  it.each([
+    ["CCO[3H]", 0], ["CCN([3H])[3H]", 0], ["CCN([3H])", 1], ["CCO[2H]", 0], ["CCN([2H])[2H]", 0]
+  ])("%s: %i ¹H on the heteroatom, and no notice that D or T was omitted", async (value, hydrogens) => {
+    const { result } = await worker.runReport({ format: "smiles", value }, "1H");
+    const onHetero = result.resonances.filter((resonance) => atomsOf([resonance]).includes(2));
+    expect(count(onHetero)).toBe(hydrogens);
+    expect(onHetero.every(isTypicalEstimated)).toBe(true);
+    expect(message(result, NmrWarningCodes.LabileProtonOmitted)).toBe("");
+  });
+});
+
+/** The drawing with its charges in the atom lines instead of `M  CHG`. */
+function withAtomLineCharges(drawing: Drawing): string {
+  const lines = molfileOf({ ...drawing, charges: {} }).split("\n");
+  for (const [atom, charge] of Object.entries(drawing.charges ?? {})) {
+    const line = lines[4 + Number(atom)];
+    lines[4 + Number(atom)] = `${line.slice(0, 36)}${String(4 - charge).padStart(3)}${line.slice(39)}`;
+  }
+  return lines.join("\n");
+}
+
+it("counts only ¹H as omitted when the estimate step is off", async () => {
+  const bare = new GnnShiftPredictor({ models: modelsFor("absent"), typicalEstimates: false, now: () => "t" });
+  for (const [value, omitted] of [["CCO", 1], ["CCO[3H]", 0], ["CCN([3H])", 1], ["CCN([3H])[3H]", 0], ["CCN([2H])[2H]", 0]] as const) {
+    expect(message(await bare.predict(smilesRequest(value, ["1H"])), NmrWarningCodes.LabileProtonOmitted), value)
+      .toBe(omitted === 0 ? "" : `${omitted} exchangeable (labile) proton(s) were omitted.`);
+  }
 });
 
 function smilesRequest(value: string, nuclei: readonly NmrNucleus[]): NmrPredictionRequest {

@@ -230,7 +230,7 @@ function estimateLegend(methods: ResultMethodSummary, directHydrogen: boolean): 
     ...(methods.hasTypical ? ["The table marks every estimated shift with ≈."] : [])
   ];
   const atomIndices = directHydrogen
-    ? "¹H indices identify host atoms, but an estimate for a hydride, a hydrogen shared between atoms or H₂ identifies the hydrogen atom itself."
+    ? "¹H indices identify host atoms, but an estimate for a hydride, a hydrogen drawn without bonds, a hydrogen shared between atoms or H₂ identifies the hydrogen atom itself."
     : "¹H indices identify host atoms.";
   return `${meanings.join(" ")} Spectrum labels include est.; linked peaks are muted/italic and exported SVG sticks are dashed. Atom indices are zero-based; ${atomIndices}`;
 }

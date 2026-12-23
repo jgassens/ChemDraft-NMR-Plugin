@@ -34,7 +34,7 @@ export function protonsOf(drawing: Drawing): { hosts: number[]; drawn?: number }
   return drawing.atoms.flatMap((element, atom) => {
     const neighbors = neighborsOf(drawing, atom);
     if (element === "H") {
-      return neighbors.length === 0 ? [] : [{ hosts: neighbors.filter((next) => !isHydrogen(next.element)).map((next) => next.atom), drawn: atom }];
+      return [{ hosts: neighbors.filter((next) => !isHydrogen(next.element)).map((next) => next.atom), drawn: atom }];
     }
     if (VALENCE[element] === undefined) return [];
     // A parser may add one to M–C=O; the drawing has none there.
@@ -113,6 +113,13 @@ export const DRAWINGS = {
   "Ru-D-H-H": { atoms: ["Ru", "H", "D", "H"], bonds: [[0, 2, 1], [2, 1, 1], [1, 3, 1]] },
   "Ru-H-H-Ru": { atoms: ["Ru", "H", "H", "Ru"], bonds: [[0, 1, 1], [1, 2, 1], [2, 3, 1]] },
   H2: { atoms: ["H", "H"], bonds: [[0, 1, 1]] },
+  "Na+ H-": { atoms: ["Na", "H"], bonds: [], charges: { 0: 1, 1: -1 } },
+  "Li+ H-": { atoms: ["Li", "H"], bonds: [], charges: { 0: 1, 1: -1 } },
+  "K+ H-": { atoms: ["K", "H"], bonds: [], charges: { 0: 1, 1: -1 } },
+  "Ca2+ H- H-": { atoms: ["Ca", "H", "H"], bonds: [], charges: { 0: 2, 1: -1, 2: -1 } },
+  "H+ Cl-": { atoms: ["H", "Cl"], bonds: [], charges: { 0: 1, 1: -1 } },
+  "Na+ D-": { atoms: ["Na", "D"], bonds: [], charges: { 0: 1, 1: -1 } },
+  "Na+ T-": { atoms: ["Na", "T"], bonds: [], charges: { 0: 1, 1: -1 } },
   bifluoride: { atoms: ["F", "H", "F"], bonds: [[0, 1, 1], [1, 2, 1]], charges: { 2: -1 } },
   "H5O2+": {
     atoms: ["O", "H", "O", "H", "H", "H", "H"],

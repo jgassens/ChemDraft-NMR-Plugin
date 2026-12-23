@@ -22,7 +22,7 @@ import { applyMetalProximityTiers } from "../../application/metalProximity";
 import type { PendingNotice, PredictionDraft } from "../../application/coverageNotices";
 import { computeMultiplet, reportedProtonCouplingHz } from "./coupling";
 import { MAX_SPHERES } from "./environmentCode";
-import { attachedDeuteriumAtoms, isDeuterium, protonCount } from "./hydrogenIsotopes";
+import { attachedDeuteriumAtoms, isDeuterium, protiumCount, protonCount } from "./hydrogenIsotopes";
 import { estimateCarbonShiftWithApplicability } from "./functionalGroupFallback";
 import { estimateProtonIncrement } from "./incrementEstimator";
 import type { CompiledNmrDatabase, NmrDatabaseEntry, NmrDatabaseProvenance } from "./localDatabase";
@@ -439,7 +439,7 @@ function predictProton(
       request.options.ignoreLabileHydrogens
     ) {
       labile.atoms.push(...atoms);
-      labile.protonCounts.push(...protonCounts);
+      labile.protonCounts.push(...atoms.map((atom) => protiumCount(molecule, atom)));
       continue;
     }
     const codes = lookup.codes;

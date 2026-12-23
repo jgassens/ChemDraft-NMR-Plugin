@@ -3,10 +3,10 @@ import type * as OCL from "openchemlib";
 import { renderNotices, type PredictionDraft } from "../../application/coverageNotices";
 import type { NmrNucleus, NmrPredictionResult, NmrResonance } from "../../domain/contracts";
 import { isMetalAtomicNumber, METAL_BOUND_ESTIMATE_FLAG } from "../../domain/metals";
-import { protonCount } from "../ocl/hydrogenIsotopes";
+import { protiumCount } from "../ocl/hydrogenIsotopes";
 import type { ProductionLookupContext } from "../ocl/productionLookup";
 import { classifyTypicalShiftAtom, classifyTypicalShiftAtomWithoutMetal } from "./classifyAtom";
-import { METAL_BOUND_KIND, type TypicalShiftNucleus } from "./kinds";
+import { METAL_BOUND_KIND, UNBONDED_HYDROGEN_KIND, type TypicalShiftNucleus } from "./kinds";
 import { metalBoundTypicalShiftEstimate, typicalShiftEstimate, type TypicalShiftEstimate } from "./typicalShiftEstimate";
 
 export const TYPICAL_ESTIMATE_FLAG = "typical-estimated";
@@ -115,7 +115,8 @@ function addEstimate(
   added: NmrResonance[],
   counts: readonly number[] = atoms.map(() => 1)
 ): void {
-  const kind = classifyTypicalShiftAtom(molecule, atoms[0], nucleus);
+  const unbonded = isProtium(molecule, atoms[0]) && partners(molecule, atoms[0]).length === 0;
+  const kind = unbonded ? UNBONDED_HYDROGEN_KIND : classifyTypicalShiftAtom(molecule, atoms[0], nucleus);
   const estimate = kind === METAL_BOUND_KIND
     ? metalBoundTypicalShiftEstimate(nucleus, classifyTypicalShiftAtomWithoutMetal(molecule, atoms[0], nucleus))
     : typicalShiftEstimate(nucleus, kind);
@@ -152,7 +153,7 @@ function classesFor(
  * the metal, but only ¹H is returned.
  * - `shared`: every ¹H of a hydrogen component bonded to a metal, a ¹H between two or more heavy atoms,
  *   and a ¹H bonded only to another hydrogen of a component that has a heavy atom.
- * - `hydrogenOnly`: the ¹H of a component of two or more hydrogens without a heavy atom (H₂).
+ * - `hydrogenOnly`: the ¹H of a component without a heavy atom (H₂, H⁻, H⁺).
  */
 function drawnHydrogens(molecule: OCL.Molecule): { shared: number[]; hydrogenOnly: number[][] } {
   const shared: number[] = [];
@@ -173,7 +174,7 @@ function drawnHydrogens(molecule: OCL.Molecule): { shared: number[]; hydrogenOnl
     const heavy = component.flatMap((atom) => heavyPartners(molecule, atom));
     const onMetal = heavy.some((atom) => isMetalAtomicNumber(molecule.getAtomicNo(atom)));
     if (heavy.length > 0) shared.push(...protium.filter((atom) => onMetal || heavyPartners(molecule, atom).length !== 1));
-    else if (component.length > 1 && protium.length > 0) hydrogenOnly.push(protium);
+    else if (protium.length > 0) hydrogenOnly.push(protium);
   }
   return { shared, hydrogenOnly };
 }
@@ -228,14 +229,4 @@ function typicalResonance(
     },
     flags: [TYPICAL_ESTIMATE_FLAG, ...(metalBound ? [METAL_BOUND_ESTIMATE_FLAG] : [])]
   };
-}
-
-/** ¹H on a host: neither D nor T. */
-function protiumCount(molecule: OCL.Molecule, host: number): number {
-  let tritium = 0;
-  for (let connection = 0; connection < molecule.getAllConnAtoms(host); connection += 1) {
-    const neighbor = molecule.getConnAtom(host, connection);
-    if (molecule.getAtomicNo(neighbor) === 1 && molecule.getAtomMass(neighbor) === 3) tritium += 1;
-  }
-  return Math.max(0, protonCount(molecule, host) - tritium);
 }

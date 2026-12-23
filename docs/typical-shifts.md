@@ -83,7 +83,8 @@ estimate; a mixed OH/OD or NHD site gets one for the remaining ¹H. The parser-i
 M–C=O is removed if a lookup emitted it and never receives an estimate. A drawn ¹H shared by two or
 more heavy atoms, metals or not, is counted once: in the signal of a partner that has one from a
 model, lookup or rule, otherwise as its own estimate at the hydrogen. An existing signal is never
-changed, so two partners that each have one both keep their count. Fluorine classes are filled
+changed, so two partners that each have one both keep their count. A ¹H drawn without bonds (H⁻, H⁺)
+gets the nucleus-wide estimate. Fluorine classes are filled
 per connected fragment, so identical ions in separate fragments each get their own estimate. The
 ¹⁹F GNN and HOSE predictor itself remains CF3-only. Tests exercise 200 varied SMILES for exactly one
 signal per requested class and send all required examples as V2000 molfiles through `workerEntry.ts`

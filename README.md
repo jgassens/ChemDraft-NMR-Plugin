@@ -215,7 +215,8 @@ transition metal have their own ranges and bases. These estimates make no accura
 claim and are never called matches. Apart from the required low confidence on
 directly metal-bound estimates, they have no confidence tier or percentage.
 
-A host carrying only drawn D or T has no ¹H signal and gets no ¹H estimate; a mixed
+A ¹H drawn without bonds (H⁻, H⁺) gets the whole-nucleus estimate. A host
+carrying only drawn D or T has no ¹H signal and gets no ¹H estimate; a mixed
 OH/OD or NHD site keeps an estimate for its remaining ordinary hydrogen. A carbon
 drawn as M–C=O gets its ¹³C CO estimate but no signal for a hydrogen the parser
 invented. For ¹⁹F, GNN and HOSE prediction remain limited to one CF3 environment;

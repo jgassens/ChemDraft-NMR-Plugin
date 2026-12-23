@@ -15,6 +15,9 @@ export type TypicalShiftNucleus = (typeof TYPICAL_SHIFT_NUCLEI)[number];
 /** An atom bonded directly to a metal (for ¹H: its host atom). No table kind; see `metalBoundRange`. */
 export const METAL_BOUND_KIND = "metal-bound";
 
+/** A ¹H drawn without any bond (H⁻, H⁺). No table kind: its estimate is the nucleus-wide value. */
+export const UNBONDED_HYDROGEN_KIND = "unbonded";
+
 /** Kinds whose estimate is a hand-set line (`handSetShifts.ts`), never a table value. */
 export const HAND_SET_KINDS = {
   "13C": ["metal-CO/terminal", "metal-CO/bridging", "metal-ring/five-iron", "metal-ring/five", "metal-ring/six"],
@@ -298,6 +301,7 @@ const LABELS: Readonly<Record<TypicalShiftNucleus, Readonly<Record<string, strin
 
 const SPECIAL_LABELS: Record<string, string> = {
   [METAL_BOUND_KIND]: "atom bonded to a metal",
+  [UNBONDED_HYDROGEN_KIND]: "hydrogen drawn without bonds",
   "metal-CO/terminal": "terminal CO on a metal",
   "metal-CO/bridging": "CO bridging two or more metals",
   "on-metal": "hydrogen on a metal"

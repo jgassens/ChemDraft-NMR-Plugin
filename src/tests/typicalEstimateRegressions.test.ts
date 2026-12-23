@@ -251,9 +251,12 @@ describe("drawn hydrogen accounting", () => {
     expect(figure?.kind === "linkedFigure" && figure.spectrum.peaks.map((peak) => peak.confidence)).toEqual(["low"]);
   });
 
-  it("does not estimate a bare proton beside chloride", async () => {
+  it("estimates a bare proton beside chloride", async () => {
     const result = await estimateProtons(v2000(["H", "Cl"], [], [[1, 1], [2, -1]]));
-    expect(result.resonances).toEqual([]);
+    expect(result.resonances).toHaveLength(1);
+    expect(result.resonances[0]).toMatchObject({
+      source: "typical-estimate", estimateRule: "nucleus-wide", equivalentNuclei: 1, atomRefs: [{ sourceAtomIndex: 0 }]
+    });
   });
 });
 
@@ -371,7 +374,7 @@ describe("notices describe only estimates finally shown for their nucleus", () =
     }, result);
     const legend = report.sections.find((section) => section.title === "Typical-estimate legend");
     expect(legend && "body" in legend ? legend.body : "")
-      .toContain("an estimate for a hydride, a hydrogen shared between atoms or H₂ identifies the hydrogen atom itself");
+      .toContain("an estimate for a hydride, a hydrogen drawn without bonds, a hydrogen shared between atoms or H₂ identifies the hydrogen atom itself");
   });
 
   it("names only estimated atoms when other declined atoms have lookup values", async () => {
