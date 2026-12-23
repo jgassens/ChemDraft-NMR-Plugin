@@ -68,13 +68,15 @@ describe("nmrPredictorManifest", () => {
     ]);
   });
 
-  it("names the ¹⁹F command CF3 only and credits NMRexp under CC BY 4.0 in the plugin description", () => {
+  it("limits matched ¹⁹F prediction to CF3 and credits NMRexp under CC BY 4.0", () => {
     const fluorine = nmrPredictorManifest.contributes.commands.find((command) => command.id === nmrPredictFluorineCommandId);
-    expect(fluorine?.title).toBe("Predict ¹⁹F NMR Shifts (CF3 only)");
-    expect(fluorine?.description).toContain("CF3 only");
+    expect(fluorine?.title).toBe("Predict ¹⁹F NMR Shifts");
+    expect(fluorine?.description).toContain("Only single-environment CF3 groups are predicted");
+    expect(fluorine?.description).toContain("All other fluorine classes");
+    expect(fluorine?.description).toContain("typical-value estimates");
     expect(fluorine?.requiredPermissions).toEqual(["selection.read", "analysis.write"]);
     const menu = nmrPredictorManifest.contributes.menus.find((entry) => entry.commandId === nmrPredictFluorineCommandId);
-    expect(menu?.title).toBe("Predict ¹⁹F NMR Shifts (CF3 only)");
+    expect(menu?.title).toBe("Predict ¹⁹F NMR Shifts");
     const description = nmrPredictorManifest.description ?? "";
     expect(description).toContain("¹⁹F shifts for CF3 groups only");
     expect(description).toContain("NMRexp");

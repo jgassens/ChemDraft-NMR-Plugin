@@ -3,14 +3,20 @@ import * as OCL from "openchemlib";
 import type { ChemicalStructureInput, NormalizedMolecule } from "../domain/contracts";
 import { NmrError, NmrErrorCodes } from "../domain/errors";
 import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../domain/warnings";
-import { countedMetalAtoms, isMetalAtomicNumber, joinElementList, METAL_NOTICE_PREFIX } from "../domain/metals";
+import { countedMetalAtoms, isMetalAtomicNumber } from "../domain/metals";
 import { isDeuterium } from "../providers/ocl/hydrogenIsotopes";
+import { metalBondsCutCopy } from "../providers/ocl/oclTopology";
+import type { PendingNotice, UnsupportedElementReason } from "./coverageNotices";
+import { separateRingFragmentAtoms } from "./metalProximity";
 
 /** normalizeStructure's output: the internal OpenChemLib molecule (never serialized/sent out) plus a
  *  serializable summary. Providers read `molecule`; the worker sends only `normalized` across. */
 export interface NormalizedStructure {
   molecule: OCL.Molecule;
   normalized: NormalizedMolecule;
+  /** `normalized.warnings` and, where the structure has one, the unsupported-element reason. Its sentence
+   *  depends on what the finished result shows, so the predictor renders it last (`coverageNotices`). */
+  notices: readonly PendingNotice[];
   /** Only for a structure with a metal: the structure as parsed, before the metal-ligand
    *  normalization changed `molecule`. Same atom and bond numbers; used for the picture only. */
   drawnMolecule?: OCL.Molecule;
@@ -137,16 +143,9 @@ export function normalizeStructure(input: ChemicalStructureInput): NormalizedStr
     molecule,
     (atom) => !SUPPORTED_ATOMIC_NUMBERS.has(molecule.getAtomicNo(atom))
   );
-  if (unsupportedAtoms.length > 0) {
-    const elements = [...new Set(unsupportedAtoms.map((atom) => molecule.getAtomLabel(atom)))].sort();
-    warnings.push(
-      nmrWarning(
-        NmrWarningCodes.UnsupportedElement,
-        unsupportedElementMessage(molecule, elements, metalAtoms),
-        { severity: "warning", atomIndices: unsupportedAtoms, details: { elements } }
-      )
-    );
-  }
+  const notices: PendingNotice[] = unsupportedAtoms.length > 0
+    ? [...warnings, unsupportedElementReason(molecule, unsupportedAtoms, metalAtoms)]
+    : warnings;
 
   const normalized: NormalizedMolecule = {
     sourceFormat: input.format,
@@ -155,27 +154,30 @@ export function normalizeStructure(input: ChemicalStructureInput): NormalizedStr
     warnings
   };
 
-  return drawnMolecule ? { molecule, normalized, drawnMolecule } : { molecule, normalized };
+  return drawnMolecule ? { molecule, normalized, notices, drawnMolecule } : { molecule, normalized, notices };
 }
 
-/**
- * One notice for every unsupported element. Metals that count (see `domain/metals.ts`) get the metal
- * sentence; any other unsupported element (Si, Se, or a plain counter-ion such as Na⁺) keeps the
- * general sentence. Without a counted metal the general sentence is the whole notice, as before.
- */
-function unsupportedElementMessage(molecule: OCL.Molecule, elements: readonly string[], metalAtoms: readonly number[]): string {
-  const general = (list: readonly string[]): string =>
-    `Unsupported element(s) ${list.join(", ")} are preserved, but shifts involving them are omitted unless a database match exists.`;
-  if (metalAtoms.length === 0) return general(elements);
-  const metals = [...new Set(metalAtoms.map((atom) => molecule.getAtomLabel(atom)))].sort();
-  const others = elements.filter((element) => !metals.includes(element));
-  const list = joinElementList(metals);
-  const amine = metalBoundAmine(molecule) ? ` ${AMINE_NOTICE}` : "";
-  const metalSentence = `${METAL_NOTICE_PREFIX}${list} compounds. Signals near ${list} are less reliable.${amine}`;
-  return others.length > 0 ? `${metalSentence} ${general(others)}` : metalSentence;
+/** The facts behind the unsupported-element notice: metals that count (`domain/metals.ts`), and the rest. */
+function unsupportedElementReason(
+  molecule: OCL.Molecule,
+  atoms: readonly number[],
+  metalAtoms: readonly number[]
+): UnsupportedElementReason {
+  const labels = (list: readonly number[]): string[] => [...new Set(list.map((atom) => molecule.getAtomLabel(atom)))].sort();
+  const metals = labels(metalAtoms);
+  const others = atoms.filter((atom) => !metals.includes(molecule.getAtomLabel(atom)));
+  return {
+    reason: "unsupported-element",
+    atoms,
+    elements: labels(atoms),
+    metals,
+    nearOthers: others.flatMap((atom) => [
+      atom, ...Array.from({ length: molecule.getAllConnAtoms(atom) }, (_, connection) => molecule.getConnAtom(atom, connection))
+    ]),
+    separateRingAtoms: metals.length > 0 ? [...separateRingFragmentAtoms(molecule)] : [],
+    amineOnMetal: metals.length > 0 && metalBoundAmine(molecule)
+  };
 }
-
-export const AMINE_NOTICE = "Hydrogens on an amine bound to the metal may be missing; draw them as atoms to include them.";
 
 /**
  * A plain and a dative metal-nitrogen bond arrive alike, so NH3 or R2NH on a metal may have lost a
@@ -307,7 +309,7 @@ function addPiRingCarbons(molecule: OCL.Molecule, counts: Map<number, number>): 
     copy.ensureHelperArrays(OCL.Molecule.cHelperRings);
     return copy;
   };
-  const organic = withCut((first) => isMetal(first));
+  const organic = metalBondsCutCopy(molecule);
   const heavy = (atom: number): number[] => neighbors(organic, atom, organic.getConnAtoms(atom));
   const ringNeighbors = (atom: number): number[] => heavy(atom).filter((other) => organic.isRingBond(organic.getBond(atom, other)));
   const runs: { metal: number; run: number[] }[] = [];

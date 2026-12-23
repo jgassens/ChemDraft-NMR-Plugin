@@ -461,6 +461,146 @@ describe("composePredictionReport", () => {
   });
 });
 
+describe("composePredictionReport: typical-estimate display groups", () => {
+  function typical(
+    id: string,
+    nucleus: NmrResonance["nucleus"],
+    deltaPpm: number,
+    atom: number,
+    equivalentNuclei = 1,
+    overrides: Partial<NmrResonance> = {}
+  ): NmrResonance {
+    return {
+      id,
+      nucleus,
+      source: "typical-estimate",
+      method: "Typical estimate",
+      deltaPpm,
+      range: { lowPpm: 60, highPpm: 110 },
+      basis: "Hand-set test basis.",
+      estimateSource: "Test source",
+      estimateRule: "hand-set",
+      estimateKind: "test-kind",
+      atomRefs: [{ sourceAtomIndex: atom, element: nucleus === "1H" ? "H" : "C", equivalentCount: equivalentNuclei }],
+      equivalentNuclei,
+      evidence: { method: "typical-estimated" },
+      flags: ["typical-estimated"],
+      ...overrides
+    };
+  }
+
+  function reportOf(resonances: NmrResonance[]) {
+    return composePredictionReport(source, {
+      ...result,
+      backend: { id: "chemdraft.gnn-hose", version: "1", method: "gnn" },
+      resonances,
+      warnings: []
+    });
+  }
+
+  function figuresOf(report: ReturnType<typeof composePredictionReport>) {
+    return report.sections.flatMap((section) => section.kind === "linkedFigure" ? [section] : []);
+  }
+
+  function tableOf(report: ReturnType<typeof composePredictionReport>) {
+    const table = report.sections.find((section) => section.kind === "table");
+    if (table?.kind !== "table") throw new Error("no shift table");
+    return table;
+  }
+
+  it("uses one figure per nucleus, never putting 1H peaks on a 13C axis", () => {
+    const report = reportOf([
+      typical("h-oh", "1H", 12, 3),
+      typical("c-acid", "13C", 163.02, 1),
+      typical("c-cf3", "13C", 115.17, 0)
+    ]);
+    const figures = figuresOf(report);
+    expect(figures.map((figure) => figure.spectrum.nucleus)).toEqual(["1H", "13C"]);
+    expect(figures.map((figure) => figure.title)).toEqual(["Predicted ¹H NMR", "Predicted ¹³C NMR"]);
+    expect(figures[0].spectrum.peaks.map((peak) => peak.id)).toEqual(["h-oh"]);
+    expect(figures[1].spectrum.peaks.map((peak) => peak.id)).toEqual(["c-acid", "c-cf3"]);
+  });
+
+  it("does not call a mixed GNN and typical-estimate result entirely GNN-predicted", () => {
+    const gnn: NmrResonance = {
+      id: "h-ch3",
+      nucleus: "1H",
+      source: "model",
+      method: "GNN prediction",
+      deltaPpm: 1.2,
+      atomRefs: [{ sourceAtomIndex: 0, element: "H", equivalentCount: 3 }],
+      equivalentNuclei: 3,
+      evidence: { method: "gnn" },
+      flags: []
+    };
+    const report = reportOf([gnn, typical("h-oh", "1H", 4.2, 2)]);
+    expect(textBodies(report)).not.toContain("Every shown shift is a GNN prediction");
+    expect(textBodies(report)).toContain("GNN predictions and typical-value estimates are shown");
+  });
+
+  it("does not call a typical-only phosphorus estimate matched or credit HOSE statistics", () => {
+    const report = reportOf([typical("p-0", "31P", -15, 0)]);
+    const [figure] = figuresOf(report);
+    expect(figure.caption).not.toContain("matched phosphorus");
+    expect(figure.caption).toContain("typical-value estimate");
+    expect(textBodies(report)).not.toContain("³¹P shifts use HOSE reference statistics");
+    expect(textBodies(report)).not.toContain("Confidence reflects the matched sphere");
+  });
+
+  it("merges equal typical estimates into one linked peak and one table row", () => {
+    const input = {
+      ...result,
+      backend: { id: "chemdraft.gnn-hose", version: "1", method: "gnn" },
+      resonances: [typical("c-first", "13C", 69, 2, 5), typical("c-second", "13C", 69, 7, 5)],
+      warnings: []
+    };
+    const report = composePredictionReport(source, input);
+    const [figure] = figuresOf(report);
+    expect(figure.spectrum.peaks).toEqual([
+      expect.objectContaining({
+        id: "c-first",
+        ppm: 69,
+        intensity: 10,
+        label: "est. 69 (60 to 110) ×10",
+        atomIndices: [2, 7]
+      })
+    ]);
+    const table = tableOf(report);
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0][table.columns.indexOf("Equiv.")]).toBe("10");
+    expect(table.rows[0][table.columns.indexOf("Atoms")]).toBe("2, 7");
+    expect(input.resonances).toHaveLength(2);
+  });
+
+  it.each([
+    ["kind", { estimateKind: "other-kind" }],
+    ["position", { deltaPpm: 70 }],
+    ["range", { range: { lowPpm: 61, highPpm: 110 } }],
+    ["basis", { basis: "A different basis." }]
+  ] as const)("does not merge typical estimates with a different %s", (_field, override) => {
+    const report = reportOf([
+      typical("c-first", "13C", 69, 2),
+      typical("c-second", "13C", 69, 7, 1, override)
+    ]);
+    expect(figuresOf(report)[0].spectrum.peaks).toHaveLength(2);
+    expect(tableOf(report).rows).toHaveLength(2);
+    expect(figuresOf(report)[0].spectrum.peaks.every((peak) => !peak.label?.includes("×"))).toBe(true);
+  });
+
+  it.each([
+    ["matched", { source: "lookup" as const, method: "HOSE lookup" as const, evidence: { method: "hose-fragment" as const } }],
+    ["network", { source: "model" as const, method: "GNN prediction" as const, evidence: { method: "gnn" as const } }],
+    ["rule", { source: "rule-estimate" as const, evidence: { method: "rule-estimated" as const }, flags: ["rule-estimated"] }]
+  ])("never merges a typical estimate with a %s value", (_method, override) => {
+    const report = reportOf([
+      typical("c-first", "13C", 69, 2),
+      typical("c-second", "13C", 69, 7, 1, override)
+    ]);
+    expect(figuresOf(report)[0].spectrum.peaks).toHaveLength(2);
+    expect(tableOf(report).rows).toHaveLength(2);
+  });
+});
+
 describe("measured accuracy in the database section (ADR-0026)", () => {
   const CORPUS_SHA = "831a31e78b004a308c7c40989e27d30698a34c506e722a91c78b6ed448fc4720";
   const hoseResult: NmrPredictionResult = {
@@ -631,13 +771,15 @@ describe("composePredictionReport: diastereotopic CH₂ split halves", () => {
       evidence: { method: "rule-estimated", estimator: increment },
       flags: []
     };
+    expect(figureOf(composePredictionReport(molecule, splitOf(gnnMean, [rule]))).caption)
+      .toContain("; rule estimates where the GNN declined.");
     const report = composePredictionReport(molecule, splitOf(hoseMean, [rule]));
     const legend = text(report, "Rule-estimate legend");
     expect(legend).toContain("rule-estimated shift with no database match");
     expect(legend).toContain("one half of a diastereotopic CH₂ pair");
     const { column } = tableOf(report);
     // Rows run downfield to upfield: the two halves near 5.1 ppm, then the rule estimate at 2.1 ppm.
-    expect(column("Method")).toEqual([SPLIT_HALF_METHOD_LABELS.hose, SPLIT_HALF_METHOD_LABELS.hose, "HOSE lookup"]);
+    expect(column("Method")).toEqual([SPLIT_HALF_METHOD_LABELS.hose, SPLIT_HALF_METHOD_LABELS.hose, "Rule estimate"]);
   });
 
   it("treats a rule-estimated mean as rule-estimated in the disclaimer (empty HOSE table)", () => {

@@ -4,8 +4,9 @@ import * as OCL from "openchemlib";
 import { afterAll, describe, expect, it } from "vitest";
 import type { PluginSelectedMolecule } from "@chemdraft/plugin-api";
 
-import { applyMetalProximityTiers, SEPARATE_RING_NOTICE } from "../application/metalProximity";
-import { AMINE_NOTICE, normalizeStructure } from "../application/normalizeStructure";
+import { AMINE_NOTICE, renderNotices, SEPARATE_RING_NOTICE } from "../application/coverageNotices";
+import { applyMetalProximityTiers } from "../application/metalProximity";
+import { normalizeStructure } from "../application/normalizeStructure";
 import { applyDiastereotopicSplit } from "../application/predictSelectedStructure";
 import type {
   ChemicalStructureInput,
@@ -469,37 +470,42 @@ describe("structures without a metal are unchanged", () => {
     expect(result.resonances.some((resonance) => resonance.tier === "low")).toBe(false);
   }, 60_000);
 
-  it("keeps the general notice for unsupported elements that are not metals", () => {
-    const { normalized } = normalizeStructure({ format: "smiles", value: "C[Si](C)(C)C" });
-    expect(normalized.warnings.find((warning) => warning.code === NmrWarningCodes.UnsupportedElement)?.message)
+  it("keeps the general notice for unsupported elements that are not metals", async () => {
+    const { warnings } = await hose.predict(request("C[Si](C)(C)C", ["1H"]));
+    expect(warnings.find((warning) => warning.code === NmrWarningCodes.UnsupportedElement)?.message)
       .toBe("Unsupported element(s) Si are preserved, but shifts involving them are omitted unless a database match exists.");
   });
 });
 
 describe("the metal notice", () => {
-  function notice(smiles: string): string[] {
-    return normalizeStructure({ format: "smiles", value: smiles }).normalized.warnings
+  async function notice(smiles: string, nucleus: NmrNucleus = "13C"): Promise<string[]> {
+    return (await hose.predict(request(smiles, [nucleus]))).warnings
       .filter((warning) => warning.code === NmrWarningCodes.UnsupportedElement)
       .map((warning) => warning.message);
   }
 
-  it("names the metals once, in one notice", () => {
-    expect(notice(COMPLEXES["PtCl2(PMe3)2"])).toEqual([
-      "This predictor was not trained on Pt compounds. Signals near Pt are less reliable."
-    ]);
-    expect(notice("Cl[Pd]Cl.Cl[Pt]Cl")).toEqual([
-      "This predictor was not trained on Pd and Pt compounds. Signals near Pd and Pt are less reliable."
-    ]);
-    expect(notice("Cl[Pd]Cl.Cl[Pt]Cl.Cl[Fe]Cl")).toEqual([
-      "This predictor was not trained on Fe, Pd and Pt compounds. Signals near Fe, Pd and Pt are less reliable."
-    ]);
+  it("names the metals once, in one notice, and promises no correction", async () => {
+    for (const [smiles, list] of [
+      [COMPLEXES["PtCl2(PMe3)2"], "Pt"],
+      ["Cl[Pd]Cl.Cl[Pt]Cl", "Pd and Pt"],
+      ["Cl[Pd]Cl.Cl[Pt]Cl.Cl[Fe]Cl", "Fe, Pd and Pt"]
+    ]) {
+      expect(await notice(smiles)).toEqual([
+        `This predictor was not trained on ${list} compounds. Values it gives near ${list} have reduced confidence and are not corrected for the metal.`
+      ]);
+    }
   });
 
-  it("keeps the general sentence for other unsupported elements in the same notice", () => {
-    expect(notice("C[Si](C)(C)C[Pd]Cl.[Na+].[Cl-]")).toEqual([
-      "This predictor was not trained on Pd compounds. Signals near Pd are less reliable. " +
-        "Unsupported element(s) Na, Si are preserved, but shifts involving them are omitted unless a database match exists."
-    ]);
+  it("keeps the general sentence for other unsupported elements in the same notice, and fits it to the signals shown", async () => {
+    const mixed = "C[Si](C)(C)C[Pd]Cl.[Na+].[Cl-]";
+    const [silent] = await notice(mixed, "31P");
+    expect(silent).toMatch(/^This predictor was not trained on Pd compounds\. /);
+    expect(silent).toContain("Unsupported element(s) Na, Si are preserved, but shifts involving them are omitted unless a database match exists.");
+    // The CH2 between Si and Pd has an estimate, so the sentence cannot say that only matches are shown.
+    const [estimated] = await notice(mixed, "13C");
+    expect(estimated).toContain("Unsupported element(s) Na, Si are preserved; the shifts shown on or next to them are ");
+    expect(estimated).toContain("typical-value estimates");
+    expect(estimated).not.toContain("omitted");
   });
 });
 
@@ -633,7 +639,7 @@ describe("honest tiers next to a metal", () => {
         const notices = result.warnings.filter((warning) => warning.code === NmrWarningCodes.UnsupportedElement);
         expect(notices).toHaveLength(1);
         expect(notices[0].message).toBe(
-          `This predictor was not trained on Ru compounds. Signals near Ru are less reliable.${SEPARATE_RING_NOTICE}`
+          `This predictor was not trained on Ru compounds. Values it gives near Ru have reduced confidence and are not corrected for the metal. ${SEPARATE_RING_NOTICE}`
         );
       }
     }
@@ -837,7 +843,7 @@ describe("a π ring drawn with a plain bond from the metal to each carbon", () =
 
   it("gives the ring signals the lowest tier, with atom numbers, picture and warnings as drawn", async () => {
     const structure = sandwich();
-    const { molecule, normalized } = normalizeStructure(structure);
+    const { molecule } = normalizeStructure(structure);
     const raw = parsed(structure);
     const classes = prepareProductionLookup(molecule, 4).protonClasses.filter((members) => members.some((atom) => atom > 0));
     const ref = (atom: number, element: string) => ({ sourceAtomIndex: atom, element, equivalentCount: 1 });
@@ -857,8 +863,9 @@ describe("a π ring drawn with a plain bond from the metal to each carbon", () =
     // Same atoms and numbering as the drawing; the metal notice points at the iron.
     expect(molecule.getAllAtoms()).toBe(raw.getAllAtoms());
     for (let atom = 0; atom < raw.getAllAtoms(); atom += 1) expect(molecule.getAtomLabel(atom)).toBe(raw.getAtomLabel(atom));
-    expect(normalized.warnings.find((warning) => warning.code === NmrWarningCodes.UnsupportedElement)?.atomIndices).toEqual([0]);
-    expect((await gnn.predict(request(structure, ["1H"]))).depiction).toEqual(buildStructureDepiction(raw));
+    const predicted = await gnn.predict(request(structure, ["1H"]));
+    expect(predicted.warnings.find((warning) => warning.code === NmrWarningCodes.UnsupportedElement)?.atomIndices).toEqual([0]);
+    expect(predicted.depiction).toEqual(buildStructureDepiction(raw));
   }, 60_000);
 
   const UNCHANGED: [string, ChemicalStructureInput][] = [
@@ -979,7 +986,7 @@ describe("π rings on a metal: two metals, large rings, clusters, cages and radi
 
 describe("the notice for an amine on a metal", () => {
   const notices = (structure: ChemicalStructureInput): string[] =>
-    normalizeStructure(structure).normalized.warnings.map((warning) => warning.message);
+    renderNotices(normalizeStructure(structure).notices, { resonances: [], nuclei: ["1H"] }).map((warning) => warning.message);
   const count = (structure: ChemicalStructureInput): number =>
     notices(structure).join(" ").split(AMINE_NOTICE).length - 1;
 
@@ -987,7 +994,7 @@ describe("the notice for an amine on a metal", () => {
     for (const smiles of ["CN(C)[Pt](Cl)Cl", "N[Pt](Cl)(Cl)N", "CN[Pt](Cl)Cl"]) {
       expect(count(plainMolfile(smiles))).toBe(1);
       expect(notices(plainMolfile(smiles))).toContain(
-        `This predictor was not trained on Pt compounds. Signals near Pt are less reliable. ${AMINE_NOTICE}`
+        `This predictor was not trained on Pt compounds. Values it gives near Pt have reduced confidence and are not corrected for the metal. ${AMINE_NOTICE}`
       );
     }
   });

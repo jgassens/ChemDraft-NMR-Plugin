@@ -39,7 +39,7 @@ const NmrEstimateProvenanceSchema = z.object({ id: z.string(), version: z.string
 
 const NmrPredictionEvidenceSchema = z.union([
   z.object({
-    method: z.literal("rule-estimated"),
+    method: z.enum(["rule-estimated", "typical-estimated"]),
     matchedSphere: z.number().optional(),
     sampleCount: z.number().optional(),
     environmentCode: z.string().optional(),
@@ -72,8 +72,8 @@ const NmrMultipletSchema = z.object({
   couplings: z.array(NmrCouplingSchema)
 });
 
-const NmrResonanceSourceSchema = z.enum(["lookup", "rule-estimate", "model"]);
-const NmrResonanceMethodSchema = z.enum(["GNN prediction", "HOSE lookup"]);
+const NmrResonanceSourceSchema = z.enum(["lookup", "rule-estimate", "typical-estimate", "model"]);
+const NmrResonanceMethodSchema = z.enum(["GNN prediction", "HOSE lookup", "Typical estimate"]);
 const NmrModelTierSchema = z.enum(["high", "medium", "low"]);
 
 const NmrReferenceLookupSchema = z.object({
@@ -101,6 +101,11 @@ const NmrResonanceSchema = z.object({
   disagreesWithReference: z.boolean().optional(),
   modelDeclines: z.array(z.string()).optional(),
   deltaPpm: z.number(),
+  range: z.object({ lowPpm: z.number(), highPpm: z.number() }).optional(),
+  basis: z.string().optional(),
+  estimateSource: z.string().optional(),
+  estimateRule: z.string().optional(),
+  estimateKind: z.string().optional(),
   atomRefs: z.array(NmrAtomReferenceSchema),
   equivalentNuclei: z.number().optional(),
   uncertainty: NmrPredictionUncertaintySchema.optional(),

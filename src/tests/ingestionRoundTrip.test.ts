@@ -178,21 +178,33 @@ describe("database ingestion ↔ production lookup round trip", () => {
 
   it.each(TRAINING)("$name: prediction from a different SMILES returns ingested shifts at sphere 4", async (training) => {
     const predictor = new OclHosePredictor({ database: DATABASE, now: () => "t" });
+    const beforeTypical = new OclHosePredictor({ database: DATABASE, typicalEstimates: false, now: () => "t" });
     for (const [nucleus, shifts] of [
       ["13C", training.carbon],
       ["1H", training.proton]
     ] as const) {
-      const result = await predictor.predict({
-        structure: { format: "smiles", value: training.alternativeSmiles },
+      const input = {
+        structure: { format: "smiles" as const, value: training.alternativeSmiles },
         nuclei: [nucleus],
-        options: { statistic: "median", hoseLevels: [4, 3, 2, 1], ignoreLabileHydrogens: true }
-      });
-      const predicted = result.resonances.map((resonance) => {
+        options: { statistic: "median" as const, hoseLevels: [4, 3, 2, 1], ignoreLabileHydrogens: true }
+      };
+      const [result, before] = await Promise.all([predictor.predict(input), beforeTypical.predict(input)]);
+      const matched = result.resonances.filter((resonance) => resonance.source !== "typical-estimate");
+      expect(matched).toEqual(before.resonances);
+      const predicted = matched.map((resonance) => {
         expect(resonance.evidence?.method).toBe("hose-fragment");
         expect(resonance.evidence?.matchedSphere).toBe(MAX_SPHERES);
         return resonance.deltaPpm;
       });
-      // Labile O–H may be omitted by the predictor; every reported resonance must be an ingested value.
+      const typical = result.resonances.filter((resonance) => resonance.source === "typical-estimate");
+      const omittedLabile = before.warnings.some((warning) => warning.code === "NMR_LABILE_PROTON_OMITTED");
+      expect(typical).toHaveLength(omittedLabile ? 1 : 0);
+      for (const resonance of typical) {
+        expect(resonance.range).toBeDefined();
+        expect(resonance.basis).toBeTruthy();
+        expect(resonance.equivalentNuclei).toBeGreaterThan(0);
+      }
+      // Every original HOSE-matched resonance must still be its ingested value.
       const ingested = [...new Set(Object.values(shifts))].sort((a, b) => a - b);
       if (nucleus === "13C") expect(predicted.sort((a, b) => a - b)).toEqual(ingested);
       else for (const ppm of predicted) expect(ingested).toContain(ppm);

@@ -55,7 +55,7 @@ A declined atom gets the warning `NMR_GNN_DECLINED`, which names the rules and t
 
 ### Fallback (section 2)
 
-When the model is missing, fails its checksum, fails to load, fails at inference, or declines an atom, that atom shows the HOSE engine's own result for it, unchanged, with its existing tiers and warnings, labeled **HOSE lookup**. That includes the engine's labeled rule estimates. When the lookup has nothing either, the atom gets no shift: nothing is fabricated.
+When the model is missing, fails its checksum, fails to load, fails at inference, or declines an atom, that atom shows the HOSE engine's value for it, with the same tier rules, labeled **HOSE lookup**. A rule estimate from the engine reads **Rule estimate** in the Method column of the report. The two halves of a split diastereotopic CH₂ read **rule estimate (GNN mean)**, **rule estimate (HOSE mean)**, **rule estimate (rule-estimated mean)** or, when the source is unknown, **rule estimate (split mean)**. When the lookup has nothing either, the atom gets no model or lookup value; a marked typical-value estimate is then shown only for nuclei that no other signal covers (see [Typical shift values](typical-shifts.md)).
 
 ### Tiers (section 3)
 
@@ -69,7 +69,7 @@ The agreement band is the 90th percentile (nearest rank) of \|GNN − observed\|
 
 ### Next to a metal (after section 3)
 
-The model was not trained on metal compounds. For a structure with a metal (`src/domain/metals.ts`: a metal with at least one bond, or a d- or f-block metal; not a plain counter-ion such as Na⁺), a separate step in `src/application/metalProximity.ts` runs after `gnnTier` and the HOSE match tiers, which are unchanged. It measures the heavy atom carrying each signal (the ¹H host atom) in bonds from the nearest metal, taking the nearest atom of a class. Within 3 bonds the tier is low. At 4 or 5 bonds it is at most medium. All signals of a separate fragment that has an unsaturated ring and no metal of its own (a π ligand drawn unattached beside the metal) are low. The step applies to GNN and HOSE lookup values alike, and to ³¹P and ¹⁹F. It never raises a tier and never changes a value. The unsupported-element notice names the metals ("This predictor was not trained on Pt compounds. Signals near Pt are less reliable.").
+The model was not trained on metal compounds. For a structure with a metal (`src/domain/metals.ts`: a metal with at least one bond, or a d- or f-block metal; not a plain counter-ion such as Na⁺), a separate step in `src/application/metalProximity.ts` runs after `gnnTier` and the HOSE match tiers, which are unchanged. It measures the heavy atom carrying each signal (the ¹H host atom) in bonds from the nearest metal, taking the nearest atom of a class. Within 3 bonds the tier is low. At 4 or 5 bonds it is at most medium. All signals of a separate fragment that has an unsaturated ring and no metal of its own (a π ligand drawn unattached beside the metal) are low. The step applies to GNN and HOSE lookup values alike, and to ³¹P and ¹⁹F. It never raises a tier and never changes a value. The unsupported-element notice names the metals ("This predictor was not trained on Pt compounds. Values it gives near Pt have reduced confidence and are not corrected for the metal.").
 
 Before featurization, a neutral P, As, Sb, S, Se or Te bonded to a metal by a plain bond loses the hydrogen OpenChemLib would invent for it (R₃P or R₂S drawn with single bonds only). Dative metal bonds are taken as parsed. The features of a metal complex therefore no longer carry that hydrogen; see the README, "Structures with a metal".
 
@@ -83,7 +83,7 @@ The plugin reports one resonance per constitutional class, the same classes the 
 
 ### Notices
 
-HOSE notices that describe a value the GNN replaced (thin-match notices, "no database match" omissions) are dropped, and the rule-estimate summary and the omission count are recounted over what is shown. When the GNN shows nothing (model unavailable, every atom declined), the HOSE notices are kept exactly as the engine wrote them.
+The HOSE engine, the GNN step and the ¹⁹F predictor do not say what became of an atom they gave no value. They hand over a reason: the nucleus, the atoms, and the facts (no lookup match, declined with its rules, model unavailable or failed, fluorine type outside the scope, labile, unsupported element, a thin match). `renderNotices` in `src/application/coverageNotices.ts` writes the sentences once, after every signal is final, from the atoms covered by a model, lookup or rule signal, those with a typical-value estimate, the hydrogens a parser invents on M–C=O, and those without any shift. So a thin-match notice appears only where that lookup value is shown, and the counts of rule estimates and omissions are taken over what is shown. The warning codes are the same as before. In `details`, `estimatedAtoms` lists the named atoms that show a typical-value estimate and `withoutShiftAtoms` those that show nothing.
 
 ## Verification
 
@@ -120,15 +120,15 @@ It exits 2 on any difference.
 
 ### What is predicted
 
-A ¹⁹F shift is given only when all the molecule's fluorine atoms form **one fluorine environment** and that environment's type is **CF3**. Environments are the plugin's stereo-free constitutional symmetry classes, and the molecule is the fluorine-bearing fragment (counterions and solvent fragments are removed), as the reviewed cleaning code (`src/providers/ocl/f19/clean.ts`) defines them for training and scoring. Types are those of protocol §6 (`src/providers/ocl/f19/fluorineType.ts`): `hetero-F`, `CF3`, `CF2`, `aryl-F`, `acyl-F`, `vinyl-F`, `alkyl-F`, `other`.
+A ¹⁹F model or lookup value is given only when all the molecule's fluorine atoms form **one fluorine environment** and that environment's type is **CF3**. Environments are the plugin's stereo-free constitutional symmetry classes, and the molecule is the fluorine-bearing fragment (counterions and solvent fragments are removed), as the reviewed cleaning code (`src/providers/ocl/f19/clean.ts`) defines them for training and scoring. Types are those of protocol §6 (`src/providers/ocl/f19/fluorineType.ts`): `hetero-F`, `CF3`, `CF2`, `aryl-F`, `acyl-F`, `vinyl-F`, `alkyl-F`, `other`.
 
-Every other fluorinated molecule gets **no ¹⁹F shift** and one plain warning. It is never given a guess and never a HOSE-only value. Neither the model nor the table is consulted for it:
+Every other fluorinated molecule gets **no model or lookup value** and one plain warning. Neither the model nor the table is consulted for it. Its fluorines are shown as marked typical-value estimates with a range (see [Typical shift values](typical-shifts.md)):
 
 | Case | Warning |
 | --- | --- |
 | More than one fluorine environment | `NMR_F19_MULTIPLE_ENVIRONMENTS`: "¹⁹F prediction is limited to molecules with one fluorine environment in this version." |
 | One environment, fluorine in separate fragments (for example two trifluoroacetate ions) | `NMR_F19_MULTIPLE_ENVIRONMENTS`: the same sentence, then "here the fluorine atoms are in N separate fragments, which this version does not treat as one environment." |
-| One environment of another type | `NMR_F19_TYPE_NOT_PREDICTED`: "¹⁹F prediction covers CF3 groups only in this version; <type> is not predicted." (for example `aryl-F`) |
+| One environment of another type | `NMR_F19_TYPE_NOT_PREDICTED`: "¹⁹F prediction covers CF3 groups only in this version; a typical-value estimate is shown for <type>." (for example `aryl-F`) |
 
 A molecule with no fluorine gets nothing for ¹⁹F and no ¹⁹F notice. ¹H, ¹³C and ³¹P behave exactly as before. A ¹⁹F request never touches their models, and their requests never load the ¹⁹F model or table.
 
@@ -173,7 +173,7 @@ Both figures describe the shipped combined predictor (the GNN with the gate-tabl
 ### Declines, fallback and tiers (protocol §5)
 
 - **Declines.** These are the same five rules as ¹H/¹³C (`domainRules.assessNode`), read against the ¹⁹F model's own training domain (`model-19F/domain.json`). They are applied to every fluorine atom of the class and its neighbors: an element outside the featurizer's set or with fewer than 50 training atoms; an (element, charge, radical) state with fewer than 20; an isotope label other than ²H or ¹³C; a structure the featurizer cannot represent; more heavy atoms than the size limit, which is 64 for ¹⁹F. A declined class carries `NMR_GNN_DECLINED`, which names the rules.
-- **Fallback.** A declined class, or the class when the model is unavailable or fails, takes the gate table's HOSE match. That match is labeled **HOSE lookup** and carries its own tier: low at sphere 1 or with fewer than 3 observations, high at sphere 3 or deeper with at least 8, medium otherwise. With no match, there is no shift (`NMR_NO_FRAGMENT_MATCH`). Values are never averaged.
+- **Fallback.** A declined class, or the class when the model is unavailable or fails, takes the gate table's HOSE match. That match is labeled **HOSE lookup** and carries its own tier: low at sphere 1 or with fewer than 3 observations, high at sphere 3 or deeper with at least 8, medium otherwise. With no match (`NMR_NO_FRAGMENT_MATCH`), a typical-value estimate is shown. Values are never averaged.
 - **Tiers of a GNN value.** The agreement band is **5.5 ppm**: the 90th percentile (nearest rank) of \|GNN − observed\| on non-declined validation observations, rounded up to the next 0.5 ppm. A HOSE match within the band gives **high** at sphere 3 or 4 and **medium** at sphere 1 or 2. Beyond the band, the GNN value is kept with tier **low**, the warning "model and reference lookup disagree" (`NMR_MODEL_LOOKUP_DISAGREEMENT`), and both values. With no HOSE match, the tier is **medium** when every member atom and its neighbors have at least 500 training atoms of their state, else **low**.
 
 Every ¹⁹F resonance carries its method label (**GNN prediction** or **HOSE lookup**) and a tier.
@@ -184,7 +184,7 @@ Every ¹⁹F resonance carries its method label (**GNN prediction** or **HOSE lo
 - **Export check.** The experiment compared the exported ONNX graph with the PyTorch checkpoint on all 13,552 validation molecules: mean 0.0033 ppm, maximum 0.049 ppm (`onnx/export_check.json`, limits 0.05 mean and 0.5 maximum).
 - **Scope, fallback and loading.** `src/tests/f19Prediction.test.ts` covers the following:
   - a CF3 molecule is predicted;
-  - CF2, aryl-F, hetero-F, acyl-F, vinyl-F, alkyl-F and two-environment molecules are declined with the exact warnings;
+  - CF2, aryl-F, hetero-F, acyl-F, vinyl-F, alkyl-F and two-environment molecules are declined with the exact warnings and get a typical-value estimate;
   - the scope agrees with `cleanRow` on a set of molecules;
   - a tampered, missing or failing model falls back to the HOSE lookup;
   - ¹H/¹³C/³¹P never load the ¹⁹F model or table;

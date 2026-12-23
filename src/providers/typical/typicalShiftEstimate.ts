@@ -49,6 +49,8 @@ export interface TypicalShiftEstimate {
   positionPpm: number;
   lowPpm: number;
   highPpm: number;
+  /** What the position is: `basis` without its range clause and end mark. */
+  positionBasis: string;
   /** One sentence: what the position and the range are. */
   basis: string;
   /** The data sets (or, for a hand-set line, the reference) the numbers come from; "" when none is named. */
@@ -64,6 +66,29 @@ export interface TypicalShiftEstimate {
  * nucleus's wide value (5% to 95% of all values). A thin kind is never the fallback of a narrower
  * kind. It always returns an estimate for ¹H, ¹³C, ¹⁹F and ³¹P.
  */
+export function metalBoundTypicalShiftEstimate(
+  nucleus: TypicalShiftNucleus,
+  kindWithoutMetal: string,
+  table: TypicalShiftTable = BUNDLED_TYPICAL_SHIFTS
+): TypicalShiftEstimate {
+  const typical = typicalShiftEstimate(nucleus, kindWithoutMetal, table);
+  const range = metalBoundRange(nucleus, table);
+  return {
+    nucleus,
+    kind: METAL_BOUND_KIND,
+    basisKind: typical.basisKind,
+    rangeKind: typical.kind,
+    rule: "metal-bound",
+    positionPpm: typical.positionPpm,
+    lowPpm: Math.min(range.lowPpm, typical.lowPpm),
+    highPpm: Math.max(range.highPpm, typical.highPpm),
+    positionBasis: typical.positionBasis,
+    basis: `${typical.positionBasis}. The wide range shown is for atoms bonded to a metal; the real value can lie outside it.`,
+    source: sourceList(range.rangeSources),
+    valueCount: typical.valueCount
+  };
+}
+
 export function typicalShiftEstimate(
   nucleus: TypicalShiftNucleus,
   kind: string,
@@ -71,6 +96,7 @@ export function typicalShiftEstimate(
 ): TypicalShiftEstimate {
   const handSet = (HAND_SET_SHIFTS as Partial<Record<string, Record<string, HandSetShift>>>)[nucleus]?.[kind];
   if (handSet) {
+    const positionBasis = `Hand-set value for ${kindLabel(nucleus, kind)}: ${handSet.rule}, ${handSet.lowPpm} to ${handSet.highPpm} ppm`;
     return {
       nucleus,
       kind,
@@ -79,7 +105,8 @@ export function typicalShiftEstimate(
       positionPpm: handSet.positionPpm,
       lowPpm: handSet.lowPpm,
       highPpm: handSet.highPpm,
-      basis: `Hand-set value for ${kindLabel(nucleus, kind)}: ${handSet.rule}, ${handSet.lowPpm} to ${handSet.highPpm} ppm.`,
+      positionBasis,
+      basis: `${positionBasis}.`,
       source: handSet.source ?? ""
     };
   }
@@ -88,6 +115,7 @@ export function typicalShiftEstimate(
   const label = nucleusLabel(nucleus);
   if (kind === METAL_BOUND_KIND) {
     const range = metalBoundRange(nucleus, table);
+    const positionBasis = `${nucleus === "1H" ? "On an atom bonded to a metal" : "Bonded to a metal"}: median of all ${count(range.valueCount)} ${sourceName(nucleusTable.main)} ${label} values`;
     return {
       nucleus,
       kind,
@@ -96,7 +124,8 @@ export function typicalShiftEstimate(
       positionPpm: range.positionPpm,
       lowPpm: range.lowPpm,
       highPpm: range.highPpm,
-      basis: `${nucleus === "1H" ? "On an atom bonded to a metal" : "Bonded to a metal"}: median of all ${count(range.valueCount)} ${sourceName(nucleusTable.main)} ${label} values; range from the 1% and 99% points of ${sourceList(range.rangeSources)}.`,
+      positionBasis,
+      basis: `${positionBasis}; range from the 1% and 99% points of ${sourceList(range.rangeSources)}.`,
       source: sourceList(range.rangeSources),
       valueCount: range.valueCount
     };
@@ -113,13 +142,15 @@ export function typicalShiftEstimate(
     const common = { nucleus, kind, positionPpm: value.positionPpm, lowPpm: value.lowPpm, highPpm: value.highPpm, valueCount: value.valueCount };
     if (value.rule === "thin-kind") {
       const fallback = value.widenedBy!;
+      const positionBasis = `Few values for ${kindLabel(nucleus, kind)}: ${median}`;
       const fallbackName = fallback.kind === "*" ? `the wide range of all ${label} values` : `the range of the broader kind ${kindLabel(nucleus, fallback.kind)}`;
       return {
         ...common,
         basisKind: kind,
         rangeKind: fallback.kind,
         rule: "thin-kind",
-        basis: `Few values for ${kindLabel(nucleus, kind)}: ${median}; range from the lowest to the highest of its own 5% and 95% points (${sourceList(value.rangeSources)}${farOut}) and ${fallbackName}.`,
+        positionBasis,
+        basis: `${positionBasis}; range from the lowest to the highest of its own 5% and 95% points (${sourceList(value.rangeSources)}${farOut}) and ${fallbackName}.`,
         source: sourceList([...new Set([...value.rangeSources, ...fallback.rangeSources])])
       };
     }
@@ -127,18 +158,21 @@ export function typicalShiftEstimate(
       ? `too few for a range of its own, so the range of an atom bonded to a metal: the 1% and 99% points of all ${label} values of ${sourceList(value.rangeSources)}.`
       : `range from the 5% and 95% points of ${sourceList(value.rangeSources)}${farOut}.`;
     const own = candidate === kind;
+    const positionBasis = own
+      ? `Typical value for ${kindLabel(nucleus, kind)}: ${median}`
+      : `Too few values for ${kindLabel(nucleus, kind)}; typical value for the broader kind ${kindLabel(nucleus, candidate)}: ${median}`;
     return {
       ...common,
       basisKind: candidate,
       rule: own ? "kind" : "broader-kind",
-      basis: own
-        ? `Typical value for ${kindLabel(nucleus, kind)}: ${median}; ${range}`
-        : `Too few values for ${kindLabel(nucleus, kind)}; typical value for the broader kind ${kindLabel(nucleus, candidate)}: ${median}; ${range}`,
+      positionBasis,
+      basis: `${positionBasis}; ${range}`,
       source: sourceList(value.rangeSources)
     };
   }
 
   const range = nucleusWideRange(nucleus, table);
+  const positionBasis = `Too few values for ${kindLabel(nucleus, kind)}; wide value for any ${label}: median of all ${count(range.valueCount)} ${sourceName(nucleusTable.main)} ${label} values`;
   return {
     nucleus,
     kind,
@@ -147,7 +181,8 @@ export function typicalShiftEstimate(
     positionPpm: range.positionPpm,
     lowPpm: range.lowPpm,
     highPpm: range.highPpm,
-    basis: `Too few values for ${kindLabel(nucleus, kind)}; wide value for any ${label}: median of all ${count(range.valueCount)} ${sourceName(nucleusTable.main)} ${label} values; range from the 5% and 95% points of ${sourceList(range.rangeSources)}.`,
+    positionBasis,
+    basis: `${positionBasis}; range from the 5% and 95% points of ${sourceList(range.rangeSources)}.`,
     source: sourceList(range.rangeSources),
     valueCount: range.valueCount
   };

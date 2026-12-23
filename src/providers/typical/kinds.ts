@@ -17,8 +17,8 @@ export const METAL_BOUND_KIND = "metal-bound";
 
 /** Kinds whose estimate is a hand-set line (`handSetShifts.ts`), never a table value. */
 export const HAND_SET_KINDS = {
-  "13C": ["metal-CO/terminal", "metal-CO/bridging"],
-  "1H": ["on-metal"]
+  "13C": ["metal-CO/terminal", "metal-CO/bridging", "metal-ring/five-iron", "metal-ring/five", "metal-ring/six"],
+  "1H": ["on-metal", "metal-ring/five-iron", "metal-ring/five", "metal-ring/six"]
 } as const;
 
 const FLUORINE_SUBSTITUENT_SPLITS = ["plain", "on-NOS/on-O", "on-NOS/on-S", "on-NOS/on-N", "on-NOS/mixed", "next-to-CF", "halogen", "on-other"] as const;
@@ -271,8 +271,16 @@ const LABELS: Readonly<Record<TypicalShiftNucleus, Readonly<Record<string, strin
     "PR3-on-transition-metal": "PR₃ on a transition metal",
     other: "other phosphorus"
   },
-  "13C": CARBON_LABELS,
+  "13C": {
+    ...CARBON_LABELS,
+    "metal-ring/five-iron": "carbon of a five-membered ring bound to iron",
+    "metal-ring/five": "carbon of a five-membered ring bound to a metal",
+    "metal-ring/six": "carbon of a six-membered ring bound to a metal"
+  },
   "1H": {
+    "metal-ring/five-iron": "hydrogen on a five-membered ring bound to iron",
+    "metal-ring/five": "hydrogen on a five-membered ring bound to a metal",
+    "metal-ring/six": "hydrogen on a six-membered ring bound to a metal",
     "on-C": "H on carbon",
     ...Object.fromEntries(Object.entries(CARBON_LABELS).map(([kind, label]) => [`on-C/${kind}`, `H on ${label}`])),
     "on-N": "H on nitrogen",

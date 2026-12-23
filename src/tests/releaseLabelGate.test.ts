@@ -9,7 +9,7 @@ import type {
 import { PluginPanelReportSchema } from "@chemdraft/plugin-api";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { isRuleEstimated } from "../domain/contracts";
+import { isRuleEstimated, isTypicalEstimated } from "../domain/contracts";
 import type { NmrPredictionResult, NmrResonance } from "../domain/contracts";
 import { DEUTERIUM_PROTON_GYROMAGNETIC_RATIO } from "../domain/firstOrderCoupling";
 import { NmrWarningCodes } from "../domain/warnings";
@@ -26,6 +26,7 @@ import {
   HD_SVG_FOOTER_PREFIX,
   HH_ESTIMATE_CAPTION_SENTENCE,
   RULE_ESTIMATE_MARKER,
+  RULE_ESTIMATE_METHOD_LABEL,
   SPLIT_HALF_METHOD_LABELS
 } from "../report/labels";
 import { renderStickSpectrumSvg } from "../report/stickSpectrumSvg";
@@ -258,6 +259,7 @@ function pendingProblems(report: PluginPanelReport): string[] {
 function methodAndTierProblems(report: PluginPanelReport, result: NmrPredictionResult): string[] {
   const problems: string[] = [];
   const ruleEstimatedAtoms = new Set(result.resonances.filter(isRuleEstimated).map(atomsKey));
+  const typicalEstimatedAtoms = new Set(result.resonances.filter(isTypicalEstimated).map(atomsKey));
   const splitAtoms = new Set(result.resonances.filter((resonance) => resonance.diastereotopicSplit).map(atomsKey));
   let protonRows = 0;
   report.sections.forEach((section, index) => {
@@ -286,17 +288,27 @@ function methodAndTierProblems(report: PluginPanelReport, result: NmrPredictionR
       protonRows += 1;
       const where = `${name} row ${rowIndex} (δ ${row[section.columns.findIndex((c) => c.startsWith("δ"))]})`;
       const atoms = section.columns.indexOf("Atoms");
-      const allowedMethods: readonly string[] = splitAtoms.has(row[atoms]) ? ALLOWED_SPLIT_METHODS : ALLOWED_METHODS;
+      const isTypical = typicalEstimatedAtoms.has(row[atoms]);
+      const isRule = ruleEstimatedAtoms.has(row[atoms]);
+      const allowedMethods: readonly string[] = splitAtoms.has(row[atoms]) ? ALLOWED_SPLIT_METHODS
+        : isRule ? [RULE_ESTIMATE_METHOD_LABEL]
+        : ALLOWED_METHODS;
       if (method < 0) problems.push(`${where}: table has no Method column`);
-      else if (!allowedMethods.includes(row[method])) {
+      else if (isTypical && row[method] !== "Typical estimate") {
+        problems.push(`${where}: typical-estimated row's method is "${row[method]}"`);
+      } else if (!isTypical && !allowedMethods.includes(row[method])) {
         problems.push(`${where}: method "${row[method]}" is not ${allowedMethods.join(" or ")}`);
       }
-      const isRule = ruleEstimatedAtoms.has(row[atoms]);
       if (confidence < 0) problems.push(`${where}: table has no Confidence (tier) column`);
       else {
         const cell = row[confidence];
         const tier = cell.match(/^(\w+)/)?.[1];
-        if (isRule) {
+        if (isTypical) {
+          if (!cell.startsWith(RULE_ESTIMATE_MARKER)) problems.push(`${where}: typical-estimated row does not start with "${RULE_ESTIMATE_MARKER}"`);
+          if (!cell.includes(" range ")) problems.push(`${where}: typical-estimated row has no range`);
+          if (!row[section.columns.findIndex((c) => c.startsWith("δ"))].startsWith("≈")) problems.push(`${where}: typical-estimated row's δ is not marked "≈"`);
+          if (!row[section.columns.indexOf("Environment")]) problems.push(`${where}: typical-estimated row has no basis`);
+        } else if (isRule) {
           // A rule-estimated row is never a database or GNN tier: it carries the documented "est." marker
           // (docs/gnn-model.md) and is visibly labeled a rule estimate in its other cells.
           if (!cell.startsWith(RULE_ESTIMATE_MARKER)) {
@@ -418,7 +430,8 @@ describe("release label gate: composed ¹H report for deuterated structures", ()
             const resonances = composed.result.resonances.filter((r) => r.nucleus === "1H");
             expect(resonances.length).toBeGreaterThan(0);
             // The path under test really ran: every shown shift has the path's method.
-            expect(resonances.map((r) => r.method)).toEqual(resonances.map(() => path.method));
+            const predicted = resonances.filter((resonance) => !isTypicalEstimated(resonance));
+            expect(predicted.map((r) => r.method)).toEqual(predicted.map(() => path.method));
             const unavailable = composed.result.warnings.some((w) => w.code === NmrWarningCodes.GnnModelUnavailable);
             expect(unavailable).toBe(path.method === "HOSE lookup");
             // The structure really has H–D couplings for the gate to bite on, on as many distinct resonances as intended.
@@ -473,7 +486,8 @@ describe("release label gate: composed ¹H report for split diastereotopic CH₂
             const halves = resonances.filter((r) => r.diastereotopicSplit);
             expect(halves.map((r) => r.diastereotopicSplit?.half)).toEqual(["a", "b"]);
             // Every predicted shift (a split pair's mean included) has the path's method.
-            expect(resonances.map((r) => r.diastereotopicSplit?.meanProvenance.method ?? r.method)).toEqual(resonances.map(() => path.method));
+            const predicted = resonances.filter((resonance) => !isTypicalEstimated(resonance));
+            expect(predicted.map((r) => r.diastereotopicSplit?.meanProvenance.method ?? r.method)).toEqual(predicted.map(() => path.method));
             expect(halves.every(isRuleEstimated)).toBe(true);
           });
 
@@ -553,11 +567,13 @@ describe("release label gate: the checks themselves bite", () => {
 
   it("accepts est. only for a rule-estimated row, and requires it to be visibly a rule estimate", () => {
     const rule = resonance({ source: "rule-estimate" });
-    const ruleRow = row({ Method: "HOSE lookup", "δ (ppm)": "≈1.20", Confidence: "est.", Environment: "rule-estimated (x)" });
+    const ruleRow = row({ Method: RULE_ESTIMATE_METHOD_LABEL, "δ (ppm)": "≈1.20", Confidence: "est.", Environment: "rule-estimated (x)" });
     expect(methodAndTierProblems(tableReport([ruleRow]), resultOf(rule))).toEqual([]);
     // est. on a GNN / HOSE-lookup row is not a tier.
     expect(methodAndTierProblems(tableReport([row({ Confidence: "est." })]), resultOf(resonance())).join()).toMatch(/tier cell/);
-    // A rule row with a database tier, or without its visible rule-estimate labels.
+    // A rule row named a lookup, with a database tier, or without its visible rule-estimate labels.
+    expect(methodAndTierProblems(tableReport([ruleRow.map((c) => (c === RULE_ESTIMATE_METHOD_LABEL ? "HOSE lookup" : c))]), resultOf(rule)).join())
+      .toMatch(/method "HOSE lookup" is not Rule estimate/);
     expect(methodAndTierProblems(tableReport([row({ Method: "HOSE lookup" })]), resultOf(rule)).join()).toMatch(/does not start with "est\."/);
     expect(methodAndTierProblems(tableReport([ruleRow.map((c, i) => (i === 1 ? "1.20" : c))]), resultOf(rule)).join()).toMatch(/not marked "≈"/);
     expect(methodAndTierProblems(tableReport([ruleRow.map((c, i) => (i === 9 ? "env" : c))]), resultOf(rule)).join()).toMatch(/does not say "rule-estimated"/);

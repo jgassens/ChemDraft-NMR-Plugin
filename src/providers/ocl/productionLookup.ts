@@ -24,6 +24,7 @@ export interface ProductionLookupContext {
   carbonClasses: readonly (readonly number[])[];
   protonClasses: readonly (readonly number[])[];
   phosphorusClasses: readonly (readonly number[])[];
+  fluorineClasses: readonly (readonly number[])[];
   maxSpheres: number;
   /** Internal data is deliberately opaque so callers cannot accidentally recreate lookup logic. */
   readonly _canonicalMolecule: OCL.Molecule;
@@ -87,6 +88,7 @@ export function prepareProductionLookup(
     carbonClasses: classes.filter((atoms) => normalized.getAtomicNo(atoms[0]) === 6),
     protonClasses: classes.filter((atoms) => protonCount(normalized, atoms[0]) > 0),
     phosphorusClasses: classes.filter((atoms) => normalized.getAtomicNo(atoms[0]) === 15),
+    fluorineClasses: classes.filter((atoms) => normalized.getAtomicNo(atoms[0]) === 9),
     maxSpheres,
     _canonicalMolecule: shiftOrder.molecule,
     _inputToCanonical: canonicalOrder.inputToCanonical.map((_, atom) =>

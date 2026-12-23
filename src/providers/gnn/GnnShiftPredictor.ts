@@ -8,15 +8,16 @@
  *    (`domainRules.assessNode`, a port of the experiment's evaluator). A declined class, and every
  *    class when the model is missing, fails its checksum, fails to load or fails at inference, shows
  *    the HOSE engine's own resonance for it, unchanged except for the label "HOSE lookup" (section 2).
- *    With no HOSE resonance either, the class gets no shift: nothing is fabricated.
+ *    With no HOSE resonance either, the final step gives the class a marked typical-value estimate
+ *    with its range and basis.
  * 2. Otherwise the class shows the GNN value of its canonical representative atom, labeled
  *    "GNN prediction", with tier high/medium/low from the HOSE match's sphere and the frozen
  *    agreement band (section 3). When |GNN − HOSE| exceeds the band the GNN value is still reported,
  *    with tier low, the warning "model and reference lookup disagree", and both values (section 4).
  *
- * The HOSE engine (`OclHosePredictor`) runs unmodified on the same request. Its warnings that
- * describe a resonance the GNN replaced (thin-match notices, omissions, the rule-estimate summary) are
- * dropped or recounted, so every remaining notice describes what is shown.
+ * The HOSE engine (`OclHosePredictor`) runs its lookup and rule stages without its typical-estimate
+ * step and hands over the reasons it had no value. `finishPrediction` then adds the typical estimates
+ * and writes every notice about coverage, so each describes what the finished result shows.
  *
  * The model loads lazily on the first ¹H/¹³C prediction (see `runtime.ts`).
  *
@@ -41,6 +42,7 @@ import { isRuleEstimated } from "../../domain/contracts";
 import { NmrError, NmrErrorCodes } from "../../domain/errors";
 import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../../domain/warnings";
 import { nucleusLabel } from "../../domain/nucleusLabel";
+import { draftFromResult, mergeWarnings, type DeclinedGroup, type PendingNotice, type PredictionDraft } from "../../application/coverageNotices";
 import { normalizeStructure } from "../../application/normalizeStructure";
 import { applyMetalProximityTiers } from "../../application/metalProximity";
 import { computeMultiplet } from "../ocl/coupling";
@@ -57,7 +59,6 @@ import { featurizationErrorCode } from "./canonicalDump";
 import {
   assessNode,
   describeNode,
-  GNN_DECLINE_RULE_DESCRIPTIONS,
   GNN_DECLINE_RULES,
   gnnDisagrees,
   gnnTier,
@@ -78,6 +79,7 @@ import { loadBundledF19Assets, predictFluorine, type F19AssetLoader } from "./f1
 import { GnnModelRuntime, type GnnModelProvider, type GnnModelState } from "./runtime";
 import { packGnnInputs } from "./tensors";
 import { GNN_TRAINING_DOMAIN } from "./trainingDomain";
+import { finishPrediction } from "../typical/addTypicalEstimates";
 
 export const GNN_HOSE_BACKEND_ID = "chemdraft.gnn-hose";
 /** The phrase ABSTENTION.md section 4 prescribes for a disagreement. */
@@ -105,6 +107,11 @@ export interface GnnShiftPredictorOptions extends OclHosePredictorOptions {
   fluorineBand?: number;
 }
 
+interface PreparedStructure {
+  molecule: OCL.Molecule;
+  context: ProductionLookupContext;
+}
+
 /** The GNN's outcome for one constitutional class. */
 interface ClassOutcome {
   nucleus: GnnNucleus;
@@ -124,6 +131,7 @@ export class GnnShiftPredictor implements NmrPredictor {
   private readonly onFeatures?: GnnShiftPredictorOptions["onFeatures"];
   private readonly fluorineAssets: F19AssetLoader;
   private readonly fluorineBand: number;
+  private readonly typicalEstimates: boolean;
 
   constructor(options: GnnShiftPredictorOptions = {}) {
     const { models, hose, domain, bands, onFeatures, fluorineAssets, fluorineBand, ...hoseOptions } = options;
@@ -134,6 +142,7 @@ export class GnnShiftPredictor implements NmrPredictor {
     this.models = models ?? new GnnModelRuntime();
     this.domain = domain ?? GNN_TRAINING_DOMAIN;
     this.bands = bands ?? GNN_AGREEMENT_BANDS;
+    this.typicalEstimates = hoseOptions.typicalEstimates ?? true;
   }
 
   /** Never loads a model. */
@@ -144,11 +153,28 @@ export class GnnShiftPredictor implements NmrPredictor {
 
   async predict(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
     throwIfAborted(signal);
+    const nuclei = dedupeNuclei(request.nuclei);
+    if (this.hose instanceof OclHosePredictor && nuclei.every((nucleus) => nucleus === "31P")) {
+      // Nothing is added to the lookup, so its own parse is enough.
+      const { draft, molecule, context } = this.hose.predictDraft(request, signal);
+      return finishPrediction(labelHoseDraft(draft), molecule, context, nuclei, this.typicalEstimates);
+    }
+    const { molecule } = normalizeStructure(request.structure);
+    const maxSpheres = Math.max(1, ...(request.options.hoseLevels.length ? request.options.hoseLevels : [MAX_SPHERES]));
+    const prepared: PreparedStructure = { molecule, context: prepareProductionLookup(molecule, maxSpheres) };
     // Each path lowers tiers next to a metal on the molecule it parsed (application/metalProximity.ts);
-    // the HOSE engine's own result is lowered already.
-    return request.nuclei.includes("19F")
-      ? this.predictWithFluorine(request, signal)
-      : this.predictHoseAndGnn(request, signal);
+    // the HOSE engine's own signals are lowered already.
+    const draft = nuclei.includes("19F")
+      ? await this.predictWithFluorine(request, nuclei, prepared, signal)
+      : await this.predictHoseAndGnn(request, nuclei, prepared, signal);
+    return finishPrediction(draft, molecule, prepared.context, nuclei, this.typicalEstimates);
+  }
+
+  /** The HOSE engine's signals and reasons before any typical estimate. */
+  private async hoseDraft(request: NmrPredictionRequest, signal?: AbortSignal): Promise<PredictionDraft> {
+    return this.hose instanceof OclHosePredictor
+      ? this.hose.predictDraft(request, signal).draft
+      : draftFromResult(await this.hose.predict(request, signal));
   }
 
   /**
@@ -157,21 +183,23 @@ export class GnnShiftPredictor implements NmrPredictor {
    * the backend's reference database and model fields describe the ¹⁹F table and model, as a
    * ³¹P-only result's describe the ³¹P table.
    */
-  private async predictWithFluorine(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
-    const nuclei = dedupeNuclei(request.nuclei);
+  private async predictWithFluorine(
+    request: NmrPredictionRequest,
+    nuclei: readonly NmrNucleus[],
+    { molecule, context }: PreparedStructure,
+    signal?: AbortSignal
+  ): Promise<PredictionDraft> {
     const others = nuclei.filter((nucleus) => nucleus !== "19F");
     // With no other nucleus the HOSE engine still parses the structure, reports its structure-level
     // notices and builds the depiction; it predicts nothing.
-    const base = others.length > 0
-      ? await this.predictHoseAndGnn({ ...request, nuclei: others }, signal)
-      : await this.hose.predict({ ...request, nuclei: [] }, signal);
+    const { result: base, notices } = others.length > 0
+      ? await this.predictHoseAndGnn({ ...request, nuclei: others }, others, { molecule, context }, signal)
+      : await this.hoseDraft({ ...request, nuclei: [] }, signal);
     throwIfAborted(signal);
 
-    const { molecule } = normalizeStructure(request.structure);
-    const maxSpheres = Math.max(1, ...(request.options.hoseLevels.length ? request.options.hoseLevels : [MAX_SPHERES]));
     const fluorine = await predictFluorine({
       molecule,
-      context: prepareProductionLookup(molecule, maxSpheres),
+      context,
       models: this.models,
       loadAssets: this.fluorineAssets,
       band: this.fluorineBand,
@@ -183,46 +211,39 @@ export class GnnShiftPredictor implements NmrPredictor {
       nucleus === "19F" ? fluorine.resonances : base.resonances.filter((resonance) => resonance.nucleus === nucleus)
     );
     const gnnShown = fluorine.resonances.some((resonance) => resonance.method === GNN_METHOD_LABEL);
-    if (others.length > 0) {
-      return applyMetalProximityTiers({
-        ...base,
-        backend: {
+    const { version, ...database } = fluorine.database;
+    const backend = others.length > 0
+      ? {
           ...base.backend,
           method: gnnShown ? "gnn" : base.backend.method,
           fluorineDatabase: fluorine.database,
           ...(fluorine.model ? { fluorineModel: fluorine.model } : {})
-        },
-        resonances,
-        warnings: [...base.warnings, ...fluorine.warnings]
-      }, molecule);
-    }
-    const { version, ...database } = fluorine.database;
-    return applyMetalProximityTiers({
-      ...base,
-      backend: {
-        id: GNN_HOSE_BACKEND_ID,
-        version,
-        method: gnnShown ? "gnn" : "hose-fragment",
-        ...database,
-        ...(fluorine.model ? { model: fluorine.model } : {})
-      },
-      resonances,
-      warnings: [...base.warnings, ...fluorine.warnings]
-    }, molecule);
+        }
+      : {
+          id: GNN_HOSE_BACKEND_ID,
+          version,
+          method: gnnShown ? "gnn" : "hose-fragment",
+          ...database,
+          ...(fluorine.model ? { model: fluorine.model } : {})
+        };
+    return {
+      result: applyMetalProximityTiers({ ...base, backend, resonances }, molecule),
+      notices: [...notices, ...fluorine.notices]
+    };
   }
 
   /** ¹H/¹³C (GNN first) and ³¹P (HOSE lookup). Never loads the ¹⁹F model or table. */
-  private async predictHoseAndGnn(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
-    throwIfAborted(signal);
-    const hoseResult = await this.hose.predict(request, signal);
-    const nuclei = dedupeNuclei(request.nuclei);
+  private async predictHoseAndGnn(
+    request: NmrPredictionRequest,
+    nuclei: readonly NmrNucleus[],
+    { molecule, context }: PreparedStructure,
+    signal?: AbortSignal
+  ): Promise<PredictionDraft> {
     const gnnNuclei = nuclei.filter((nucleus): nucleus is GnnNucleus => nucleus === "1H" || nucleus === "13C");
-    if (gnnNuclei.length === 0) {
-      // ³¹P only: the HOSE result, unchanged apart from the method label.
-      return { ...hoseResult, resonances: hoseResult.resonances.map(labelHose) };
-    }
+    const hoseDraft = await this.hoseDraft(request, signal);
+    if (gnnNuclei.length === 0) return labelHoseDraft(hoseDraft);
+    const { result: hoseResult, notices: hoseNotices } = hoseDraft;
 
-    const { molecule } = normalizeStructure(request.structure);
     let features: GnnMoleculeFeatures | undefined;
     let featureError: string | undefined;
     try {
@@ -231,8 +252,6 @@ export class GnnShiftPredictor implements NmrPredictor {
       featureError = featurizationErrorCode(error);
     }
     this.onFeatures?.(features ? { features } : { error: featureError ?? "GNN_FEATURIZATION_FAILED" });
-    const maxSpheres = Math.max(1, ...(request.options.hoseLevels.length ? request.options.hoseLevels : [MAX_SPHERES]));
-    const context = prepareProductionLookup(molecule, maxSpheres);
     const hoseByClass = new Map(
       hoseResult.resonances.map((resonance) => [
         classKey(resonance.nucleus, resonance.atomRefs.map((ref) => ref.sourceAtomIndex)),
@@ -240,7 +259,7 @@ export class GnnShiftPredictor implements NmrPredictor {
       ])
     );
 
-    const gnnWarnings: NmrPredictionWarning[] = [];
+    const gnnNotices: PendingNotice[] = [];
     const outcomes = new Map<GnnNucleus, ClassOutcome[]>();
     const disclosureState: ResonanceDisclosureState = { heavyAtomDiastereotopyAttempted: false };
     for (const nucleus of gnnNuclei) {
@@ -253,14 +272,14 @@ export class GnnShiftPredictor implements NmrPredictor {
       const state = await this.models.load(nucleus);
       throwIfAborted(signal);
       const nucleusOutcomes =
-        await this.predictNucleus(nucleus, classes, state, features, featureError, molecule, context, request, hoseByClass, gnnWarnings);
+        await this.predictNucleus(nucleus, classes, state, features, featureError, molecule, context, request, hoseByClass, gnnNotices);
       outcomes.set(nucleus, nucleusOutcomes);
       // The HOSE engine disclosed the limitations of the classes it showed. A class it did not show
       // and the GNN does gets the same checks here (the checks are per resonance).
       const gnnOnly = nucleusOutcomes.flatMap((outcome) => (!outcome.hose && outcome.shipped ? [outcome.shipped] : []));
       if (gnnOnly.length > 0) {
         discloseResonanceLimitations(
-          molecule, nucleus, gnnOnly, gnnWarnings, request.options.ignoreLabileHydrogens, disclosureState
+          molecule, nucleus, gnnOnly, gnnNotices, request.options.ignoreLabileHydrogens, disclosureState
         );
       }
       throwIfAborted(signal);
@@ -276,15 +295,10 @@ export class GnnShiftPredictor implements NmrPredictor {
         }
       }
     }
-    const allOutcomes = [...outcomes.values()].flat();
-    const warnings = [
-      ...reconcileHoseWarnings(hoseResult.warnings, hoseResult.resonances, allOutcomes, nuclei, resonances),
-      ...mergeWarningsByCode(gnnWarnings, MERGED_GNN_CODES)
-    ];
     const gnnShippedNuclei = gnnNuclei.filter((nucleus) =>
       resonances.some((resonance) => resonance.nucleus === nucleus && resonance.method === GNN_METHOD_LABEL)
     );
-    return applyMetalProximityTiers({
+    const result = applyMetalProximityTiers({
       ...hoseResult,
       backend: {
         ...hoseResult.backend,
@@ -302,9 +316,9 @@ export class GnnShiftPredictor implements NmrPredictor {
             }
           : {})
       },
-      resonances,
-      warnings
+      resonances
     }, molecule);
+    return { result, notices: [...hoseNotices, ...orderGnnNotices(gnnNotices)] };
   }
 
   private async predictNucleus(
@@ -317,7 +331,7 @@ export class GnnShiftPredictor implements NmrPredictor {
     context: ProductionLookupContext,
     request: NmrPredictionRequest,
     hoseByClass: ReadonlyMap<string, NmrResonance>,
-    warnings: NmrPredictionWarning[]
+    notices: PendingNotice[]
   ): Promise<ClassOutcome[]> {
     const fallback = (atoms: readonly number[], declines: readonly GnnDeclineRule[] = []): ClassOutcome => {
       const hose = hoseByClass.get(classKey(nucleus, atoms));
@@ -331,11 +345,7 @@ export class GnnShiftPredictor implements NmrPredictor {
     };
     if (classes.length === 0) return [];
     if (state.status === "unavailable") {
-      warnings.push(nmrWarning(
-        NmrWarningCodes.GnnModelUnavailable,
-        `The ${nucleusLabel(nucleus)} GNN model is unavailable (${state.reason}); ${nucleusLabel(nucleus)} shifts are HOSE lookup values. ${state.message}`,
-        { details: { nucleus, reason: state.reason } }
-      ));
+      notices.push({ reason: "model-failure", nucleus, failure: "unavailable", cause: state.reason, message: state.message });
       return classes.map((atoms) => fallback(atoms));
     }
 
@@ -368,11 +378,9 @@ export class GnnShiftPredictor implements NmrPredictor {
       try {
         predictions = await state.model.run({ features, tensors: packGnnInputs(features) });
       } catch (error) {
-        warnings.push(nmrWarning(
-          NmrWarningCodes.GnnInferenceFailed,
-          `GNN inference failed for ${nucleusLabel(nucleus)}; ${nucleusLabel(nucleus)} shifts are HOSE lookup values. ${error instanceof Error ? error.message : String(error)}`,
-          { details: { nucleus } }
-        ));
+        notices.push({
+          reason: "model-failure", nucleus, failure: "inference", message: error instanceof Error ? error.message : String(error)
+        });
         return classes.map((atoms) => fallback(atoms));
       }
     }
@@ -392,7 +400,7 @@ export class GnnShiftPredictor implements NmrPredictor {
       const disagrees = gnnDisagrees(value, lookup, sphere, band);
       const shipped = gnnResonance(nucleus, atoms, value, tier, reference, disagrees, hose, molecule, context, request);
       if (disagrees && reference) {
-        warnings.push(nmrWarning(
+        notices.push(nmrWarning(
           NmrWarningCodes.ModelLookupDisagreement,
           `${nucleusLabel(nucleus)} ${nucleus === "1H" ? "host atoms" : "atoms"} ${atoms.join(", ")}: ${MODEL_LOOKUP_DISAGREEMENT_PHRASE} (GNN prediction ${shipped.deltaPpm.toFixed(2)} ppm, HOSE lookup ${reference.deltaPpm.toFixed(2)} ppm, agreement band ${band} ppm). The GNN value is shown with tier low; the values are not averaged.`,
           {
@@ -404,31 +412,18 @@ export class GnnShiftPredictor implements NmrPredictor {
       return { nucleus, atoms, hose, declines: [], shipped };
     });
 
-    // One notice per distinct set of decline rules, naming the rules and the atoms.
-    const byRules = new Map<string, { declines: readonly GnnDeclineRule[]; atoms: number[]; withoutShift: number[] }>();
-    for (const outcome of outcomes) {
-      if (outcome.declines.length === 0) continue;
-      const key = outcome.declines.join(",");
-      const group = byRules.get(key) ?? { declines: outcome.declines, atoms: [], withoutShift: [] };
-      group.atoms.push(...outcome.atoms);
-      if (!outcome.shipped) group.withoutShift.push(...outcome.atoms);
-      byRules.set(key, group);
+    // One reason per nucleus, with one group per distinct set of decline rules.
+    const byRules = new Map<string, DeclinedGroup>();
+    for (const { declines, atoms } of outcomes) {
+      if (declines.length === 0) continue;
+      const key = declines.join(",");
+      byRules.set(key, {
+        rules: declines,
+        atoms: [...(byRules.get(key)?.atoms ?? []), ...atoms],
+        ...(featureError && declines.includes("graph") ? { featurizerError: featureError } : {})
+      });
     }
-    for (const { declines, atoms, withoutShift } of byRules.values()) {
-      const sorted = [...atoms].sort((a, b) => a - b);
-      const reasons = declines.map((rule) => GNN_DECLINE_RULE_DESCRIPTIONS[rule]).join("; ");
-      const noShift = withoutShift.length
-        ? ` No HOSE lookup value exists for ${withoutShift.length === sorted.length ? "them" : `atoms ${[...withoutShift].sort((a, b) => a - b).join(", ")}`}, so no shift is shown there.`
-        : "";
-      warnings.push(nmrWarning(
-        NmrWarningCodes.GnnDeclined,
-        `GNN prediction withheld for ${nucleusLabel(nucleus)} ${nucleus === "1H" ? "host atoms" : "atoms"} ${sorted.join(", ")} (zero-based): ${reasons}. The HOSE lookup value is shown instead where one exists.${noShift}`,
-        {
-          atomIndices: sorted,
-          details: { nucleus, rules: [...declines], ...(featureError && declines.includes("graph") ? { featurizerError: featureError } : {}) }
-        }
-      ));
-    }
+    if (byRules.size > 0) notices.push({ reason: "declined", nucleus, groups: [...byRules.values()] });
     return outcomes;
   }
 }
@@ -496,132 +491,22 @@ function labelHose(resonance: NmrResonance): NmrResonance {
   return { ...resonance, method: HOSE_METHOD_LABEL };
 }
 
-/**
- * Keep the HOSE engine's notices that still describe what is shown. A notice about a resonance the
- * GNN replaced is dropped (thin-match notices, "no database match" omissions); the rule-estimate
- * summary and the omission count are recounted over what is shown. When the GNN shows nothing (model
- * unavailable, everything declined), every notice is kept exactly as the HOSE engine wrote it.
- */
-function reconcileHoseWarnings(
-  hoseWarnings: readonly NmrPredictionWarning[],
-  hoseResonances: readonly NmrResonance[],
-  outcomes: readonly ClassOutcome[],
-  nuclei: readonly NmrNucleus[],
-  shown: readonly NmrResonance[]
-): NmrPredictionWarning[] {
-  const replaced = outcomes.filter((outcome) => outcome.shipped?.method === GNN_METHOD_LABEL);
-  if (replaced.length === 0) return [...hoseWarnings];
-  const replacedKeys = new Set(replaced.map((outcome) => classKey(outcome.nucleus, outcome.atoms)));
-  const replacedHose = hoseResonances.filter((resonance) =>
-    replacedKeys.has(classKey(resonance.nucleus, resonance.atomRefs.map((ref) => ref.sourceAtomIndex)))
-  );
-  const thinMatchMessages = new Set(
-    replacedHose.flatMap((resonance) => {
-      const atoms = atomsKey(resonance.atomRefs.map((ref) => ref.sourceAtomIndex));
-      const sampleCount = resonance.evidence?.sampleCount;
-      return [
-        `${atoms}|Only ${sampleCount} reference shift(s) for ${nucleusLabel(resonance.nucleus)} ${resonance.deltaPpm} ppm.`,
-        `${atoms}|${nucleusLabel(resonance.nucleus)} ${resonance.deltaPpm} ppm matched only a 1-sphere environment; confidence is low.`
-      ];
-    })
-  );
-
-  const estimates = shown.filter(isRuleEstimated);
-  const omittedAtoms = outcomes
-    .filter((outcome) => !outcome.shipped)
-    .reduce((sum, outcome) => sum + outcome.atoms.length, 0);
-  const kept: NmrPredictionWarning[] = [];
-  for (const warning of hoseWarnings) {
-    switch (warning.code) {
-      case NmrWarningCodes.SmallReferencePopulation:
-      case NmrWarningCodes.LowHoseSphereMatch:
-        if (thinMatchMessages.has(`${atomsKey(warning.atomIndices ?? [])}|${warning.message}`)) continue;
-        break;
-      case NmrWarningCodes.NoFragmentMatch: {
-        const nucleus = warning.details?.nucleus;
-        if ((nucleus === "1H" || nucleus === "13C") && replacedKeys.has(classKey(nucleus, warning.atomIndices ?? []))) continue;
-        break;
-      }
-      case NmrWarningCodes.RuleEstimated:
-        if (estimates.length > 0) kept.push(ruleEstimateWarning(estimates, nuclei));
-        continue;
-      case NmrWarningCodes.PartialPrediction:
-        if (warning.details?.nucleus === "31P") break;
-        if (omittedAtoms > 0) {
-          kept.push(nmrWarning(
-            NmrWarningCodes.PartialPrediction,
-            `${omittedAtoms} unmatched atom environment(s) were omitted because no applicable rule estimate exists.`,
-            { severity: "warning", details: { omittedEnvironmentCount: omittedAtoms } }
-          ));
-        }
-        continue;
-    }
-    kept.push(warning);
-  }
-  return kept;
+function labelHoseDraft({ result, notices }: PredictionDraft): PredictionDraft {
+  return { result: { ...result, resonances: result.resonances.map(labelHose) }, notices };
 }
 
-/** The HOSE engine's rule-estimate summary, recounted over the estimates still shown. */
-function ruleEstimateWarning(estimates: readonly NmrResonance[], nuclei: readonly NmrNucleus[]): NmrPredictionWarning {
-  const estimateAtoms = (values: readonly NmrResonance[]): number[] =>
-    [...new Set(values.flatMap((resonance) => resonance.atomRefs.map((ref) => ref.sourceAtomIndex)))].sort((a, b) => a - b);
-  const atomLists = nuclei.flatMap((nucleus) => {
-    const atoms = estimateAtoms(estimates.filter((resonance) => resonance.nucleus === nucleus));
-    return atoms.length ? [`${nucleusLabel(nucleus)} ${nucleus === "1H" ? "host atoms" : "atoms"} ${atoms.join(", ")}`] : [];
-  });
-  return nmrWarning(
-    NmrWarningCodes.RuleEstimated,
-    `${estimates.length} resonance(s) had no database match and are shown as rule estimates (est.): ${atomLists.join("; ")}. Atom indices are zero-based; ¹H indices identify the host atom.`,
-    { severity: "warning", atomIndices: estimateAtoms(estimates) }
-  );
+/** Disagreements (merged into one notice) and declines first, in first-seen order, then the rest. */
+function orderGnnNotices(notices: readonly PendingNotice[]): PendingNotice[] {
+  const isDisagreement = (notice: PendingNotice): notice is NmrPredictionWarning =>
+    "code" in notice && notice.code === NmrWarningCodes.ModelLookupDisagreement;
+  const isDecline = (notice: PendingNotice): boolean => "reason" in notice && notice.reason === "declined";
+  const disagreements = notices.filter(isDisagreement);
+  return [
+    ...notices.flatMap((notice) =>
+      notice === disagreements[0] ? [mergeWarnings(disagreements)] : isDecline(notice) ? [notice] : []),
+    ...notices.filter((notice) => !isDisagreement(notice) && !isDecline(notice))
+  ];
 }
-
-/**
- * One entry per warning code, in first-seen order. Same-code warnings (one per atom class, or per
- * nucleus) merge: atomIndices become the sorted union, the messages are kept in full (each names its
- * own atoms), and details keep the keys all entries agree on plus an `entries` list of every
- * original details object. A code that occurs once is returned untouched.
- */
-function mergeWarningsByCode(
-  warnings: readonly NmrPredictionWarning[],
-  codes: ReadonlySet<string>
-): NmrPredictionWarning[] {
-  const passthrough = warnings.filter((warning) => !codes.has(warning.code));
-  const groups = new Map<string, NmrPredictionWarning[]>();
-  for (const warning of warnings.filter((item) => codes.has(item.code))) {
-    const group = groups.get(warning.code);
-    if (group) group.push(warning);
-    else groups.set(warning.code, [warning]);
-  }
-  const merged = [...groups.values()].map((group) => {
-    if (group.length === 1) return group[0];
-    const atoms = group.flatMap((warning) => warning.atomIndices ?? []);
-    const detailList = group.flatMap((warning) => (warning.details ? [warning.details] : []));
-    const shared: Record<string, unknown> = {};
-    for (const key of Object.keys(detailList[0] ?? {})) {
-      const value = JSON.stringify(detailList[0][key]);
-      if (detailList.every((details) => key in details && JSON.stringify(details[key]) === value)) {
-        shared[key] = detailList[0][key];
-      }
-    }
-    const entry: NmrPredictionWarning = {
-      code: group[0].code,
-      message: [...new Set(group.map((warning) => warning.message))].join(" "),
-      severity: group.some((warning) => warning.severity === "error")
-        ? "error"
-        : group.some((warning) => warning.severity === "warning") ? "warning" : "info"
-    };
-    if (atoms.length > 0) entry.atomIndices = [...new Set(atoms)].sort((a, b) => a - b);
-    if (detailList.length > 0) entry.details = { ...shared, entries: detailList };
-    return entry;
-  });
-  return [...merged, ...passthrough];
-}
-
-const MERGED_GNN_CODES: ReadonlySet<string> = new Set([
-  NmrWarningCodes.ModelLookupDisagreement,
-  NmrWarningCodes.GnnDeclined
-]);
 
 function representativeOf(context: ProductionLookupContext, atoms: readonly number[]): number {
   return context._representativeByAtom[atoms[0]] ?? atoms[0];

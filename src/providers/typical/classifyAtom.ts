@@ -1,7 +1,7 @@
 import * as OCL from "openchemlib";
 
 import { isMetalAtomicNumber, isTransitionMetalAtomicNumber } from "../../domain/metals";
-import { aromaticComponentIsCarbocyclic } from "../ocl/oclTopology";
+import { aromaticComponentIsCarbocyclic, metalBondsCutCopy } from "../ocl/oclTopology";
 import { METAL_BOUND_KIND, type TypicalShiftNucleus } from "./kinds";
 
 /**
@@ -12,13 +12,22 @@ import { METAL_BOUND_KIND, type TypicalShiftNucleus } from "./kinds";
  *
  * - ¹⁹F, ³¹P, ¹³C: `atom` is the fluorine, phosphorus or carbon atom.
  * - ¹H: `atom` is the heavy atom carrying the hydrogen (the plugin's ¹H host atom) or a drawn
- *   hydrogen atom, which is read as its host. A metal host, or a drawn H bridging two or more
- *   metals, gives the hand-set kind `on-metal`.
+ *   hydrogen atom, which is read as its host. A metal host or any drawn H in a hydrogen component
+ *   bonded to a metal gives the hand-set kind `on-metal`.
  *
  * An atom bonded directly to a metal (for ¹H: a host atom bonded to a metal) is `metal-bound`,
  * except a CO on metals (hand-set kinds) and PR₃ on one transition metal (a table kind).
  */
 export function classifyTypicalShiftAtom(molecule: OCL.Molecule, atom: number, nucleus: TypicalShiftNucleus): string {
+  return classify(molecule, atom, nucleus, false);
+}
+
+/** The kind the atom would have without its direct metal bond, preserving its present hydrogen count. */
+export function classifyTypicalShiftAtomWithoutMetal(molecule: OCL.Molecule, atom: number, nucleus: TypicalShiftNucleus): string {
+  return classify(molecule, atom, nucleus, true);
+}
+
+function classify(molecule: OCL.Molecule, atom: number, nucleus: TypicalShiftNucleus, withoutMetal: boolean): string {
   molecule.ensureHelperArrays(OCL.Molecule.cHelperRings);
   if (!Number.isInteger(atom) || atom < 0 || atom >= molecule.getAllAtoms()) {
     throw new Error(`Atom ${atom} is not in the molecule.`);
@@ -26,15 +35,15 @@ export function classifyTypicalShiftAtom(molecule: OCL.Molecule, atom: number, n
   switch (nucleus) {
     case "19F":
       requireElement(molecule, atom, 9);
-      return fluorineKind(molecule, atom);
+      return fluorineKind(molecule, atom, withoutMetal);
     case "31P":
       requireElement(molecule, atom, 15);
-      return phosphorusKind(molecule, atom);
+      return phosphorusKind(molecule, atom, withoutMetal);
     case "13C":
       requireElement(molecule, atom, 6);
-      return carbonKind(molecule, atom);
+      return carbonKind(molecule, atom, withoutMetal);
     case "1H":
-      return protonKind(molecule, atom);
+      return protonKind(molecule, atom, withoutMetal);
   }
 }
 
@@ -128,13 +137,16 @@ function isCarbonylCarbon(molecule: OCL.Molecule, atom: number): boolean {
  * A carbon with two partners (heavy atoms and hydrogens), no hydrogen and no multiple bond: a
  * carbene center, drawn neutral (`[C]`, a radical flag) or charged. Not an sp³ carbon.
  */
-function isCarbene(molecule: OCL.Molecule, atom: number): boolean {
-  return molecule.getAtomicNo(atom) === 6 && !molecule.isAromaticAtom(atom) && multipleBonds(molecule, atom).length === 0 &&
-    hydrogenCount(molecule, atom) === 0 && neighbors(molecule, atom).length === 2;
+function isCarbene(molecule: OCL.Molecule, atom: number, withoutMetal = false): boolean {
+  return molecule.getAtomicNo(atom) === 6 && !molecule.isAromaticAtom(atom) &&
+    multipleBonds(molecule, atom).filter((n) => !withoutMetal || !n.metal).length === 0 &&
+    hydrogenCount(molecule, atom) === 0 && neighbors(molecule, atom).filter((n) => !withoutMetal || !n.metal).length === 2;
 }
 
-function isSp3(molecule: OCL.Molecule, atom: number): boolean {
-  return !molecule.isAromaticAtom(atom) && multipleBonds(molecule, atom).length === 0 && !isCarbene(molecule, atom);
+function isSp3(molecule: OCL.Molecule, atom: number, withoutMetal = false): boolean {
+  return !molecule.isAromaticAtom(atom) &&
+    multipleBonds(molecule, atom).filter((n) => !withoutMetal || !n.metal).length === 0 &&
+    !isCarbene(molecule, atom, withoutMetal);
 }
 
 /**
@@ -182,13 +194,13 @@ function aromaticRingSize(molecule: OCL.Molecule, atom: number): "six-ring" | "f
 
 // ---------------------------------------------------------------- ¹⁹F
 
-function fluorineKind(molecule: OCL.Molecule, fluorine: number): string {
-  const partners = neighbors(molecule, fluorine);
-  if (partners.some((n) => n.metal)) return METAL_BOUND_KIND;
+function fluorineKind(molecule: OCL.Molecule, fluorine: number, withoutMetal = false): string {
+  const partners = neighbors(molecule, fluorine).filter((n) => !withoutMetal || !n.metal);
+  if (!withoutMetal && partners.some((n) => n.metal)) return METAL_BOUND_KIND;
   if (partners.length + molecule.getImplicitHydrogens(fluorine) !== 1) return "other"; // F⁻, bridging F
   if (partners.length === 0 || partners[0].atomicNo === 1) return "hetero-F/other"; // HF
   const host = partners[0].atom;
-  if (partners[0].atomicNo !== 6) return heteroFluorineKind(molecule, host);
+  if (partners[0].atomicNo !== 6) return heteroFluorineKind(molecule, host, withoutMetal);
   if (molecule.getAtomCharge(host) !== 0) return "other";
 
   const fluorines = fluorineCount(molecule, host);
@@ -202,8 +214,8 @@ function fluorineKind(molecule: OCL.Molecule, fluorine: number): string {
       n.aromatic && n.atomicNo === 6 && fluorineCount(molecule, n.atom) > 0);
     return orthoFluorine ? "aryl-F/ortho-F" : "aryl-F/no-ortho-F";
   }
-  if (isSp3(molecule, host)) {
-    const others = heavyNeighbors(molecule, host).filter((n) => n.atomicNo !== 9);
+  if (isSp3(molecule, host, withoutMetal)) {
+    const others = heavyNeighbors(molecule, host).filter((n) => n.atomicNo !== 9 && (!withoutMetal || !n.metal));
     if (fluorines === 3) return others.length === 1 ? trifluoromethylKind(molecule, others[0]) : "other";
     const group = fluorines === 2 ? (hydrogens === 0 ? "CF2" : hydrogens === 1 ? "CHF2" : undefined)
       : fluorines === 1 ? (hydrogens === 0 ? "CF-tertiary" : hydrogens === 1 ? "CHF" : hydrogens === 2 ? "CH2F" : undefined)
@@ -214,10 +226,11 @@ function fluorineKind(molecule: OCL.Molecule, fluorine: number): string {
   if (isCarbonylCarbon(molecule, host)) {
     // The carbonyl carbon's partner besides O and this F: carbon (or H) versus a heteroatom.
     const oxygen = carbonylOxygen(molecule, host)!;
-    const partner = heavyNeighbors(molecule, host).filter((n) => n.atom !== fluorine && n.atom !== oxygen.atom);
+    const partner = heavyNeighbors(molecule, host).filter((n) =>
+      n.atom !== fluorine && n.atom !== oxygen.atom && (!withoutMetal || !n.metal));
     return partner.some((n) => n.atomicNo !== 6) ? "acyl-F/on-hetero" : "acyl-F/on-C";
   }
-  const doubles = multipleBonds(molecule, host);
+  const doubles = multipleBonds(molecule, host).filter((n) => !withoutMetal || !n.metal);
   if (doubles.length === 1 && doubles[0].order === 2) {
     if (doubles[0].atomicNo !== 6) return "vinyl-F/other";
     const partnerBearsF = fluorineCount(molecule, doubles[0].atom) > 0;
@@ -225,7 +238,8 @@ function fluorineKind(molecule: OCL.Molecule, fluorine: number): string {
     if (fluorines !== 1) return "vinyl-F/other";
     if (partnerBearsF) return "vinyl-F/=CF/partner-F";
     // The C–F carbon's third partner: O, N or S; a hydrogen (=CHF); anything else.
-    const third = heavyNeighbors(molecule, host).filter((n) => n.atom !== fluorine && n.atom !== doubles[0].atom);
+    const third = heavyNeighbors(molecule, host).filter((n) =>
+      n.atom !== fluorine && n.atom !== doubles[0].atom && (!withoutMetal || !n.metal));
     if (third.some((n) => n.atomicNo === 7 || n.atomicNo === 8 || n.atomicNo === 16)) return "vinyl-F/=CF/partner-no-F/on-hetero";
     return third.length === 0 && hydrogens > 0 ? "vinyl-F/=CF/partner-no-F/=CHF" : "vinyl-F/=CF/partner-no-F/other";
   }
@@ -267,9 +281,9 @@ function fluorinatedCarbonSplit(molecule: OCL.Molecule, others: readonly Neighbo
   return "plain";
 }
 
-function heteroFluorineKind(molecule: OCL.Molecule, host: number): string {
+function heteroFluorineKind(molecule: OCL.Molecule, host: number, withoutMetal = false): string {
   const fluorines = fluorineCount(molecule, host);
-  const hostNeighbors = heavyNeighbors(molecule, host);
+  const hostNeighbors = heavyNeighbors(molecule, host).filter((n) => !withoutMetal || !n.metal);
   switch (molecule.getAtomicNo(host)) {
     case 16: {
       if (fluorines === 5) return "hetero-F/SF5"; // SF₆ is S-other
@@ -308,13 +322,13 @@ function heteroFluorineKind(molecule: OCL.Molecule, host: number): string {
 
 // ---------------------------------------------------------------- ³¹P
 
-function phosphorusKind(molecule: OCL.Molecule, phosphorus: number): string {
+function phosphorusKind(molecule: OCL.Molecule, phosphorus: number, withoutMetal = false): string {
   const all = neighbors(molecule, phosphorus);
   const metals = all.filter((n) => n.metal);
   const ligands = all.filter((n) => !n.metal);
   const implicitHydrogens = molecule.getImplicitHydrogens(phosphorus);
   const charge = molecule.getAtomCharge(phosphorus);
-  if (metals.length > 0) {
+  if (!withoutMetal && metals.length > 0) {
     const phosphine = metals.length === 1 && isTransitionMetalAtomicNumber(metals[0].atomicNo) && charge === 0 &&
       ligands.length + implicitHydrogens === 3 &&
       ligands.every((n) => (n.atomicNo === 6 || n.atomicNo === 1) && n.order === 1 && !n.aromatic);
@@ -351,7 +365,8 @@ function phosphorusKind(molecule: OCL.Molecule, phosphorus: number): string {
       partner = [8, 16, 34, 7, 6].map((atomicNo) => anions.find((n) => n.atomicNo === atomicNo)).find((n) => n !== undefined) ?? anions[0];
       if (!partner) return "phosphonium";
     } else if (doubles.length === 0 && extraHydrogen) {
-      const terminal = (atomicNo: number) => ligands.find((n) => n.atomicNo === atomicNo && heavyNeighbors(molecule, n.atom).length === 1);
+      const terminal = (atomicNo: number) => ligands.find((n) => n.atomicNo === atomicNo &&
+        heavyNeighbors(molecule, n.atom).filter((partner) => !withoutMetal || !partner.metal).length === 1);
       partner = terminal(8) ?? terminal(16) ?? terminal(34);
       if (!partner) return "phosphonium";
     }
@@ -376,7 +391,8 @@ function phosphorusKind(molecule: OCL.Molecule, phosphorus: number): string {
     // A P–OH is drawn as the minor tautomer of a P(=O)–H (an H-phosphonate (RO)₂P(=O)H drawn as
     // (RO)₂P–OH, a secondary phosphine oxide drawn as R₂P–OH): read it as that P=O, the H counting as R.
     const hydroxy = ligands.find((n) => n.atomicNo === 8 && molecule.getAtomCharge(n.atom) === 0 &&
-      heavyNeighbors(molecule, n.atom).length === 1 && hydrogenCount(molecule, n.atom) > 0);
+      heavyNeighbors(molecule, n.atom).filter((partner) => !withoutMetal || !partner.metal).length === 1 &&
+      hydrogenCount(molecule, n.atom) > 0);
     if (hydroxy) return phosphorylKind(ligands.filter((n) => n.atom !== hydroxy.atom));
     const elements = ligands.map((n) => n.atomicNo);
     const halogens = elements.filter((z) => HALOGENS.has(z)).length;
@@ -393,7 +409,7 @@ function phosphorusKind(molecule: OCL.Molecule, phosphorus: number): string {
     if (phosphorusHydrogens >= 2) return "P(III)/R2PH-RPH2/primary"; // PH₃ too
     const carbons = ligands.filter((n) => n.atomicNo === 6);
     if (carbons.every((n) => molecule.isAromaticAtom(n.atom))) return "P(III)/R3P/all-aryl";
-    if (carbons.every((n) => isSp3(molecule, n.atom))) return "P(III)/R3P/all-alkyl";
+    if (carbons.every((n) => isSp3(molecule, n.atom, withoutMetal))) return "P(III)/R3P/all-alkyl";
     return "P(III)/R3P/mixed";
   }
   return "other";
@@ -444,10 +460,12 @@ function phosphorylKind(rest: readonly Neighbor[]): string {
 
 // ---------------------------------------------------------------- ¹³C
 
-function carbonKind(molecule: OCL.Molecule, carbon: number): string {
+function carbonKind(molecule: OCL.Molecule, carbon: number, withoutMetal = false): string {
   const all = neighbors(molecule, carbon);
   const metals = all.filter((n) => n.metal);
-  if (metals.length > 0) {
+  if (!withoutMetal && metals.length > 0) {
+    const ring = metalRingKind(molecule, carbon);
+    if (ring) return ring;
     // A CO: one oxygen by a double or triple bond (C=O, C#O, [C-]#[O+]), no drawn hydrogen and only
     // metals besides. Implicit hydrogens are ignored, because OpenChemLib would give a carbonyl drawn
     // as M–C=O a hydrogen the user did not draw.
@@ -457,16 +475,75 @@ function carbonKind(molecule: OCL.Molecule, carbon: number): string {
     }
     return METAL_BOUND_KIND;
   }
-  return organicCarbonKind(molecule, carbon);
+  return organicCarbonKind(molecule, carbon, withoutMetal);
 }
 
-function organicCarbonKind(molecule: OCL.Molecule, carbon: number): string {
-  if (molecule.getAtomCharge(carbon) !== 0) return "other";
+// A molecule must not be edited after classification; this cache is keyed by object identity.
+const ORGANIC_BY_MOLECULE = new WeakMap<OCL.Molecule, OCL.Molecule>();
+
+function organicLigand(molecule: OCL.Molecule): OCL.Molecule {
+  let organic = ORGANIC_BY_MOLECULE.get(molecule);
+  if (!organic) ORGANIC_BY_MOLECULE.set(molecule, (organic = metalBondsCutCopy(molecule)));
+  return organic;
+}
+
+function metalRingKind(molecule: OCL.Molecule, carbon: number): string | undefined {
+  const organic = organicLigand(molecule);
+  if (!organic.isRingAtom(carbon)) return undefined;
+  const rings = organic.getRingSet();
+  const transitionMetals = (atom: number): number[] => neighbors(molecule, atom)
+    .filter((n) => n.order <= 1 && isTransitionMetalAtomicNumber(n.atomicNo)).map((n) => n.atom);
+
+  // A fused atom can qualify through more than one ring or metal: five before six, iron first.
+  for (const size of [5, 6] as const) {
+    let otherMetal = false;
+    for (let ring = 0; ring < rings.getSize(); ring += 1) {
+      if (rings.getRingSize(ring) !== size || !rings.isAtomMember(ring, carbon)) continue;
+      const members = rings.getRingAtoms(ring);
+      if (members.some((atom) => molecule.getAtomicNo(atom) !== 6)) continue;
+      const shared = transitionMetals(members[0]).filter((metal) =>
+        members.every((atom) => transitionMetals(atom).includes(metal)));
+      if (size === 5 && shared.some((metal) => molecule.getAtomicNo(metal) === 26)) return "metal-ring/five-iron";
+      otherMetal ||= shared.length > 0;
+    }
+    if (otherMetal) return size === 5 ? "metal-ring/five" : "metal-ring/six";
+  }
+  return undefined;
+}
+
+function inMetalPiRing(molecule: OCL.Molecule, carbon: number): boolean {
+  const organic = organicLigand(molecule);
+  if (!organic.isRingAtom(carbon)) return false;
+  const metals = neighbors(molecule, carbon).filter((n) => n.metal && n.order <= 1).map((n) => n.atom);
+  const boundTo = (atom: number, metal: number): boolean =>
+    neighbors(molecule, atom).some((n) => n.atom === metal && n.order <= 1);
+  for (const metal of metals) {
+    const members = new Set([carbon]);
+    const pending = [carbon];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (let connection = 0; connection < organic.getConnAtoms(current); connection += 1) {
+        const next = organic.getConnAtom(current, connection);
+        if (organic.getAtomicNo(next) !== 6 || members.has(next) || !organic.isRingAtom(next)) continue;
+        const bond = organic.getBond(current, next);
+        if (bond < 0 || !organic.isRingBond(bond) || !boundTo(next, metal)) continue;
+        members.add(next);
+        pending.push(next);
+      }
+    }
+    if (members.size >= 3) return true;
+  }
+  return false;
+}
+
+function organicCarbonKind(molecule: OCL.Molecule, carbon: number, withoutMetal = false): string {
   const hydrogens = hydrogenCount(molecule, carbon);
+  if (withoutMetal && inMetalPiRing(molecule, carbon)) return hydrogens > 0 ? "aromatic/CH" : "aromatic/C";
+  if (molecule.getAtomCharge(carbon) !== 0) return "other";
   if (molecule.isAromaticAtom(carbon)) return hydrogens > 0 ? "aromatic/CH" : "aromatic/C";
-  if (isCarbene(molecule, carbon)) return "other";
-  const multiple = multipleBonds(molecule, carbon);
-  const heavy = heavyNeighbors(molecule, carbon);
+  if (isCarbene(molecule, carbon, withoutMetal)) return "other";
+  const multiple = multipleBonds(molecule, carbon).filter((n) => !withoutMetal || !n.metal);
+  const heavy = heavyNeighbors(molecule, carbon).filter((n) => !withoutMetal || !n.metal);
   const resonance = amideResonance(molecule, carbon);
   if (resonance) return carbonylKind(heavy.filter((n) => n.atom !== resonance.oxygen.atom), hydrogens);
   if (multiple.length === 1) {
@@ -516,27 +593,45 @@ function carbonylKind(rest: readonly Neighbor[], hydrogens: number): string {
 
 // ---------------------------------------------------------------- ¹H
 
-function protonKind(molecule: OCL.Molecule, atom: number): string {
+function protonKind(molecule: OCL.Molecule, atom: number, withoutMetal = false): string {
   let host = atom;
   if (molecule.getAtomicNo(atom) === 1) {
     const partners = neighbors(molecule, atom);
-    // A hydride bridging two or more metals, by plain or dative bonds.
-    if (partners.length >= 2 && partners.every((n) => n.metal)) return "on-metal";
-    if (partners.length !== 1) return "on-other";
+    const component = [atom];
+    const visited = new Set(component);
+    for (let index = 0; index < component.length; index += 1) {
+      for (const partner of neighbors(molecule, component[index])) {
+        if (partner.metal) return "on-metal";
+        if (partner.atomicNo === 1 && !visited.has(partner.atom)) {
+          visited.add(partner.atom);
+          component.push(partner.atom);
+        }
+      }
+    }
+    if (partners.length !== 1) {
+      // Shared between non-metal atoms: their common kind if they agree (O–H–O), else no kind of its own.
+      const kinds = new Set(partners.map((partner) => partner.atomicNo === 1 ? "on-other" : protonKind(molecule, partner.atom, withoutMetal)));
+      return kinds.size === 1 ? [...kinds][0] : "on-other";
+    }
     host = partners[0].atom;
   }
   const hostAtomicNo = molecule.getAtomicNo(host);
   if (isMetalAtomicNumber(hostAtomicNo)) return "on-metal";
-  if (bondedToMetal(molecule, host)) return METAL_BOUND_KIND;
+  if (!withoutMetal && hostAtomicNo === 6) {
+    const ring = metalRingKind(molecule, host);
+    if (ring) return ring;
+  }
+  if (!withoutMetal && bondedToMetal(molecule, host)) return METAL_BOUND_KIND;
   switch (hostAtomicNo) {
     case 6:
-      return `on-C/${organicCarbonKind(molecule, host)}`;
+      return `on-C/${organicCarbonKind(molecule, host, withoutMetal)}`;
     case 7: {
       if (molecule.isAromaticAtom(host)) return "on-N/aromatic";
-      return heavyNeighbors(molecule, host).some((n) => isCarbonylCarbon(molecule, n.atom)) ? "on-N/amide" : "on-N/other";
+      return heavyNeighbors(molecule, host).filter((n) => !withoutMetal || !n.metal)
+        .some((n) => isCarbonylCarbon(molecule, n.atom)) ? "on-N/amide" : "on-N/other";
     }
     case 8: {
-      const heavy = heavyNeighbors(molecule, host);
+      const heavy = heavyNeighbors(molecule, host).filter((n) => !withoutMetal || !n.metal);
       if (heavy.some((n) => isCarbonylCarbon(molecule, n.atom))) return "on-O/carboxylic-acid";
       if (heavy.some((n) => n.atomicNo === 6 && molecule.isAromaticAtom(n.atom))) return "on-O/phenol";
       return "on-O/other";

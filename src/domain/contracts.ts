@@ -83,7 +83,7 @@ export interface NmrEstimateProvenance {
 
 export type NmrPredictionEvidence =
   | (NmrPredictionEvidenceBase & {
-      method: "rule-estimated";
+      method: "rule-estimated" | "typical-estimated";
       /** Current producers always supply this. Optionality preserves older schema-v1 session data. */
       estimator?: NmrEstimateProvenance;
     })
@@ -118,7 +118,7 @@ export interface NmrMultiplet {
 }
 
 /** Method label every resonance carries (ABSTENTION.md section 5). */
-export type NmrResonanceMethod = "GNN prediction" | "HOSE lookup";
+export type NmrResonanceMethod = "GNN prediction" | "HOSE lookup" | "Typical estimate";
 
 /** Tier of a GNN prediction (ABSTENTION.md section 3). A name only, never a probability. */
 export type NmrModelTier = "high" | "medium" | "low";
@@ -132,11 +132,16 @@ export interface NmrReferenceLookup {
   environmentCode?: string;
 }
 
+export interface NmrEstimateRange {
+  lowPpm: number;
+  highPpm: number;
+}
+
 export interface NmrResonance {
   id: string;
   nucleus: NmrNucleus;
   /** Origin of the primary shift. Optional only for older schema-v1 session data. */
-  source?: "lookup" | "rule-estimate" | "model";
+  source?: "lookup" | "rule-estimate" | "typical-estimate" | "model";
   /**
    * "GNN prediction" or "HOSE lookup" (rule estimates and HOSE matches shown as the fallback are
    * both "HOSE lookup"). Optional only for session data that predates the GNN.
@@ -156,6 +161,12 @@ export interface NmrResonance {
   /** For a HOSE lookup value shown because the GNN declined these atoms: the decline rules. */
   modelDeclines?: readonly string[];
   deltaPpm: number;
+  /** Typical-value estimates carry their range and provenance; older session data leaves these absent. */
+  range?: NmrEstimateRange;
+  basis?: string;
+  estimateSource?: string;
+  estimateRule?: string;
+  estimateKind?: string;
   atomRefs: readonly NmrAtomReference[];
   /** Predicted count of equivalent nuclei. This is NOT an experimental integral. */
   equivalentNuclei?: number;
@@ -215,6 +226,14 @@ export interface NmrPredictedMeanProvenance {
 /** Preserve estimate labelling for saved results predating the explicit source field. */
 export function isRuleEstimated(resonance: NmrResonance): boolean {
   return resonance.source === "rule-estimate" || resonance.evidence?.method === "rule-estimated";
+}
+
+export function isTypicalEstimated(resonance: NmrResonance): boolean {
+  return resonance.source === "typical-estimate" || resonance.evidence?.method === "typical-estimated";
+}
+
+export function isEstimated(resonance: NmrResonance): boolean {
+  return isRuleEstimated(resonance) || isTypicalEstimated(resonance);
 }
 
 export interface NmrReferenceDatabase {

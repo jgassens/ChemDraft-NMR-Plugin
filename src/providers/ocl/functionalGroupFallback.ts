@@ -12,8 +12,9 @@ import {
 /**
  * Coarse carbon functional-group shift helpers. The numeric function supports bounded rule tests; the live
  * provider routes unmatched carbon environments through `estimateCarbonShiftWithApplicability`, so
- * unsupported chemistry is omitted rather than guaranteed a number. Applicable values remain rough,
- * disclosed `rule-estimated` approximations, never measured matches.
+ * unsupported chemistry receives no functional-class rule value. The later typical-estimate step
+ * handles it separately. Applicable values remain rough, disclosed `rule-estimated` approximations,
+ * never measured matches.
  */
 
 const HALOGENS = new Set([9, 17, 35, 53]);

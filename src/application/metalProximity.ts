@@ -1,17 +1,14 @@
 import type * as OCL from "openchemlib";
 
 import type { NmrModelTier, NmrPredictionResult, NmrResonance } from "../domain/contracts";
-import { isRuleEstimated } from "../domain/contracts";
-import { countedMetalAtoms, isMetalAtomicNumber, METAL_NOTICE_PREFIX, NEAR_METAL_FLAG } from "../domain/metals";
-import { NmrWarningCodes } from "../domain/warnings";
+import { isEstimated } from "../domain/contracts";
+import { countedMetalAtoms, isMetalAtomicNumber, NEAR_METAL_FLAG } from "../domain/metals";
 import { f19HoseTier } from "../providers/gnn/f19/hoseTable";
 
 /** Bonds from the nearest metal within which a signal gets the lowest tier. */
 export const METAL_LOWEST_TIER_BONDS = 3;
 /** Bonds from the nearest metal within which a signal's tier is at most medium. */
 export const METAL_MEDIUM_TIER_BONDS = 5;
-export const SEPARATE_RING_NOTICE =
-  " An unsaturated ring drawn next to the metal but not bonded to it is predicted as a free molecule.";
 
 const TIER_RANK: Readonly<Record<NmrModelTier, number>> = { low: 0, medium: 1, high: 2 };
 
@@ -25,7 +22,7 @@ const TIER_RANK: Readonly<Record<NmrModelTier, number>> = { low: 0, medium: 1, h
  * - within 3 bonds the tier is low;
  * - at 4 or 5 bonds it is at most medium;
  * - a signal of a separate fragment that has an unsaturated ring and no metal of its own (a π ligand
- *   drawn beside the metal) is low, and the metal notice says so once.
+ *   drawn beside the metal) is low.
  * A GNN value's `tier` is lowered in place. A HOSE value, whose tier the report derives from its match
  * sphere and population, carries the lowered tier in `tier` only when the cap lowers it. A lowered
  * signal gets the flag `near-metal` (the report then says "near a metal"). A rule estimate claims no
@@ -37,12 +34,10 @@ export function applyMetalProximityTiers(result: NmrPredictionResult, molecule: 
 
   const distance = bondDistances(molecule, metals, METAL_MEDIUM_TIER_BONDS);
   const separateRing = separateRingFragmentAtoms(molecule);
-  let separateRingSignal = false;
 
   const resonances = result.resonances.map((resonance) => {
     const atoms = resonance.atomRefs.map((ref) => ref.sourceAtomIndex);
     const inSeparateRing = atoms.some((atom) => separateRing.has(atom));
-    if (inSeparateRing) separateRingSignal = true;
     const nearest = Math.min(...atoms.map((atom) => distance.get(atom) ?? Infinity));
     const cap: NmrModelTier | undefined =
       inSeparateRing || nearest <= METAL_LOWEST_TIER_BONDS ? "low"
@@ -51,21 +46,11 @@ export function applyMetalProximityTiers(result: NmrPredictionResult, molecule: 
     return cap ? capTier(resonance, cap) : resonance;
   });
 
-  const warnings = separateRingSignal
-    ? result.warnings.map((warning) =>
-        warning.code === NmrWarningCodes.UnsupportedElement &&
-        warning.message.startsWith(METAL_NOTICE_PREFIX) &&
-        !warning.message.includes(SEPARATE_RING_NOTICE)
-          ? { ...warning, message: noticeWithSeparateRing(warning.message) }
-          : warning
-      )
-    : result.warnings;
-
-  return { ...result, resonances, warnings };
+  return { ...result, resonances };
 }
 
 function capTier(resonance: NmrResonance, cap: NmrModelTier): NmrResonance {
-  if (isRuleEstimated(resonance)) return resonance;
+  if (isEstimated(resonance)) return resonance;
   const current = resonance.tier ?? hoseMatchTier(resonance);
   if (current === undefined || TIER_RANK[current] <= TIER_RANK[cap]) return resonance;
   return { ...resonance, tier: cap, flags: [...resonance.flags, NEAR_METAL_FLAG] };
@@ -77,14 +62,6 @@ function hoseMatchTier(resonance: NmrResonance): NmrModelTier | undefined {
   const sampleCount = resonance.evidence?.sampleCount;
   if (resonance.evidence?.method !== "hose-fragment" || sphere === undefined || sampleCount === undefined) return undefined;
   return f19HoseTier(sphere, sampleCount);
-}
-
-/** The metal sentences, then the separate-ring sentence, then any general unsupported-element text. */
-function noticeWithSeparateRing(message: string): string {
-  const generalStart = message.indexOf(" Unsupported element(s) ");
-  return generalStart < 0
-    ? `${message}${SEPARATE_RING_NOTICE}`
-    : `${message.slice(0, generalStart)}${SEPARATE_RING_NOTICE}${message.slice(generalStart)}`;
 }
 
 /** Shortest path in bonds from any of `sources`, over every bond (dative and explicit-H included). */
@@ -108,7 +85,7 @@ function bondDistances(molecule: OCL.Molecule, sources: readonly number[], maxBo
 
 /** Atoms of fragments that contain no metal atom and have an unsaturated ring (an aromatic ring bond
  *  or a ring multiple bond). Fragments are connected by every bond, dative bonds included. */
-function separateRingFragmentAtoms(molecule: OCL.Molecule): Set<number> {
+export function separateRingFragmentAtoms(molecule: OCL.Molecule): Set<number> {
   const neighbors = adjacency(molecule);
   const fragment = Array<number>(molecule.getAllAtoms()).fill(-1);
   let count = 0;

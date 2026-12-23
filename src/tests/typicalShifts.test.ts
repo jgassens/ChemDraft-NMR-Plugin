@@ -366,9 +366,13 @@ describe("typical-shift atom kinds", () => {
     expect(kindOf(nucleus, smiles)).toBe(expected);
   });
 
-  it("has a SMILES for every kind the classifier can return", () => {
+  it("has a structure for every kind the classifier can return", () => {
+    const v2000RingKinds = new Set(["metal-ring/five-iron", "metal-ring/five", "metal-ring/six"]);
     for (const nucleus of TYPICAL_SHIFT_NUCLEI) {
-      const covered = new Set(CASES.filter(([n]) => n === nucleus).map(([, , kind]) => kind));
+      const covered = new Set([
+        ...CASES.filter(([n]) => n === nucleus).map(([, , kind]) => kind),
+        ...(nucleus === "13C" || nucleus === "1H" ? v2000RingKinds : [])
+      ]);
       const expected = [
         ...TYPICAL_SHIFT_TABLE_KINDS[nucleus],
         ...((HAND_SET_KINDS as Partial<Record<string, readonly string[]>>)[nucleus] ?? []),
@@ -402,9 +406,9 @@ describe("typical-shift atom kinds", () => {
     const terminal = moleculeOfMolfile(v2000(["Rh", "Cl", "H"], [[1, 2, 1], [1, 3, 1]]));
     expect(classifyTypicalShiftAtom(terminal, atomsOf(terminal, 1)[0], "1H")).toBe("on-metal");
     expect(kindOf("1H", "[Fe]<-[H-]->[Fe]")).toBe("on-metal");
-    // An H between a metal and a non-metal is not a metal hydride.
+    // An H shared between a metal and a non-metal is one on-metal hydrogen.
     const mixed = moleculeOfMolfile(v2000(["Rh", "H", "B"], [[1, 2, 1], [2, 3, 1]]));
-    expect(classifyTypicalShiftAtom(mixed, atomsOf(mixed, 1)[0], "1H")).toBe("on-other");
+    expect(classifyTypicalShiftAtom(mixed, atomsOf(mixed, 1)[0], "1H")).toBe("on-metal");
   });
 
   it("reads an H-phosphonate (RO)₂P(=O)H as P=O in every drawing, never as a phosphite", () => {
@@ -840,14 +844,17 @@ describe("typical-shift estimates and the fallback chain", () => {
     expect(kindLabel("13C", METAL_BOUND_KIND)).toBe("atom bonded to a metal");
   });
 
-  it("gives the three hand-set lines exactly as set", () => {
+  it("gives the nine hand-set lines exactly as set", () => {
     expect(typicalShiftEstimate("13C", "metal-CO/terminal", table)).toMatchObject({
       rule: "hand-set", positionPpm: 200, lowPpm: 150, highPpm: 250,
       source: "Organometallic HyperTextbook gives 180 to 250; the range here is widened"
     });
     expect(typicalShiftEstimate("13C", "metal-CO/terminal", table).basis).toContain("middle of the range");
-    expect(typicalShiftEstimate("13C", "metal-CO/bridging", table)).toMatchObject({ rule: "hand-set", positionPpm: 255, lowPpm: 230, highPpm: 280, source: "" });
-    expect(typicalShiftEstimate("13C", "metal-CO/bridging", table).basis).toContain("wide estimate");
+    expect(typicalShiftEstimate("13C", "metal-CO/bridging", table)).toMatchObject({
+      rule: "hand-set", positionPpm: 260, lowPpm: 230, highPpm: 290,
+      source: "Wikipedia, Metal carbonyl, gives 230 to 280 (as cited there: Elschenbroich, Organometallics); diiron compounds in doi 10.1039/DT9740002398 give 273 to 282; the range here is widened"
+    });
+    expect(typicalShiftEstimate("13C", "metal-CO/bridging", table).basis).toContain("middle of the range");
     expect(typicalShiftEstimate("1H", "on-metal", table)).toMatchObject({
       rule: "hand-set", positionPpm: -17.5, lowPpm: -60, highPpm: 25, source: "Organometallic HyperTextbook"
     });

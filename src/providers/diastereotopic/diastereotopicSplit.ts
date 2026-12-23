@@ -54,7 +54,7 @@ import type {
   NmrPredictionResult,
   NmrResonance
 } from "../../domain/contracts";
-import { isRuleEstimated } from "../../domain/contracts";
+import { isRuleEstimated, isTypicalEstimated } from "../../domain/contracts";
 import { NmrWarningCodes, type NmrPredictionWarning } from "../../domain/warnings";
 import { PROTON_COUPLING_REPORTING_THRESHOLD_HZ, reportedProtonCouplingHz } from "../ocl/coupling";
 import { isPlainDrawing, isPlainSource, parseStructure, stereoisomerFills, stereoSurvey } from "./stereo";
@@ -422,6 +422,7 @@ function splitResult(
   /** A ¹H resonance on candidate CH2 carbons only, two H each: what a split would apply to. */
   const coversOnlyCh2 = (resonance: NmrResonance, carbons: { has(atom: number): boolean }): boolean =>
     resonance.nucleus === "1H" &&
+    !isTypicalEstimated(resonance) &&
     !resonance.flags.includes("exchangeable-proton") &&
     isUnsplitPairCount(resonance) &&
     resonance.atomRefs.every((ref) => carbons.has(ref.sourceAtomIndex));

@@ -7,6 +7,9 @@
 /** Inline marker on a rule-estimated shift or confidence cell (docs/gnn-model.md). */
 export const RULE_ESTIMATE_MARKER = "est.";
 
+/** Method cell of a rule estimate shown as the fallback. A split half has its own labels, below. */
+export const RULE_ESTIMATE_METHOD_LABEL = "Rule estimate";
+
 /** Inline label on H–D multiplet descriptions, spectrum peak labels and J lists. */
 export const HD_ESTIMATE_LABEL = "H–D est.";
 

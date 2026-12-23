@@ -70,6 +70,46 @@ describe("renderStickSpectrumSvg", () => {
     expect(matched).not.toContain("est.");
   });
 
+  it("anchors long estimate labels inside both edges of the SVG", () => {
+    const edgeEstimate = (id: string, deltaPpm: number): NmrResonance => ({
+      ...resonance(deltaPpm),
+      id,
+      source: "typical-estimate",
+      range: { lowPpm: deltaPpm - 10, highPpm: deltaPpm + 10 },
+      basis: "Test basis",
+      estimateKind: id,
+      evidence: { method: "typical-estimated" }
+    });
+    const svg = renderStickSpectrumSvg(result([
+      edgeEstimate("left", 220),
+      edgeEstimate("right", 0)
+    ]));
+    const left = /<text x="([\d.]+)"[^>]*text-anchor="(\w+)"[^>]*>est\. 220 \(210 to 230\)<\/text>/.exec(svg);
+    const right = /<text x="([\d.]+)"[^>]*text-anchor="(\w+)"[^>]*>est\. 0 \(-10 to 10\)<\/text>/.exec(svg);
+    expect(left?.[2]).toBe("start");
+    expect(right?.[2]).toBe("end");
+    expect(Number(left?.[1])).toBeGreaterThanOrEqual(0);
+    expect(Number(right?.[1])).toBeLessThanOrEqual(640);
+  });
+
+  it("merges equal typical estimates into one stick with their atom count", () => {
+    const estimate = (id: string, atom: number): NmrResonance => ({
+      ...resonance(69, 5),
+      id,
+      source: "typical-estimate",
+      range: { lowPpm: 60, highPpm: 110 },
+      basis: "Same basis",
+      estimateKind: "same-kind",
+      atomRefs: [{ sourceAtomIndex: atom, element: "C", equivalentCount: 5 }],
+      evidence: { method: "typical-estimated" }
+    });
+    const svg = renderStickSpectrumSvg(result([estimate("first", 2), estimate("second", 7)]));
+    expect([...svg.matchAll(/<line[^>]*stroke="#64748b"/g)]).toHaveLength(1);
+    expect(svg).toContain("est. 69 (60 to 110) ×10</text>");
+    expect(svg).toContain("est. / dashed stick = typical estimate; no database match");
+    expect(svg).not.toContain("typical or rule estimate");
+  });
+
   it.each([400, 600, 800])("renders H/D sticks at the requested %i MHz field", (protonFrequencyMHz) => {
     const spectrum = result([{
       ...resonance(2, 3), nucleus: "1H",

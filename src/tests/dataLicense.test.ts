@@ -152,6 +152,24 @@ describe("typical shift values: NMRexp, Ilm-NMR-P31 and NMRShiftDB2 credit (docs
     for (const text of [TYPICAL_SHIFTS_DATA_FILE, TYPICAL_SHIFTS_NOTICE_FILE, "Typical shift values"]) expect(thirdParty).toContain(text);
   });
 
+  it("lists all nine hand-set lines and their sources in THIRD_PARTY_NOTICES", () => {
+    const notice = readFileSync(join(pluginRoot, "THIRD_PARTY_NOTICES.md"), "utf8").replace(/\s+/g, " ");
+    for (const text of [
+      "Nine hand-set lines",
+      "terminal CO",
+      "bridging CO",
+      "hydrogen on a metal",
+      "iron-bound five-carbon rings",
+      "other transition-metal five-carbon rings",
+      "six-carbon rings",
+      "Organometallic HyperTextbook",
+      "10.3390/ph19111756"
+    ]) {
+      expect(notice).toContain(text);
+    }
+    expect(notice).not.toContain("Three hand-set lines");
+  });
+
   it("describes far-out removal as ¹⁹F and ³¹P only, in the notice and the method", () => {
     const notice = readFileSync(join(pluginRoot, TYPICAL_SHIFTS_NOTICE_FILE), "utf8").replace(/\s+/g, " ");
     expect(notice).toContain("for ¹⁹F and ³¹P only, far-out values left out of those points");

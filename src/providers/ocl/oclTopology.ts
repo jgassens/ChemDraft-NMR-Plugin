@@ -1,4 +1,20 @@
-import type * as OCL from "openchemlib";
+import * as OCL from "openchemlib";
+
+import { isMetalAtomicNumber } from "../../domain/metals";
+
+/** An index-preserving copy for organic-ligand topology, with every metal bond made non-connecting. */
+export function metalBondsCutCopy(molecule: OCL.Molecule): OCL.Molecule {
+  const copy = new OCL.Molecule(0, 0);
+  molecule.copyMolecule(copy);
+  for (let bond = 0; bond < molecule.getAllBonds(); bond += 1) {
+    if (isMetalAtomicNumber(molecule.getAtomicNo(molecule.getBondAtom(0, bond))) ||
+        isMetalAtomicNumber(molecule.getAtomicNo(molecule.getBondAtom(1, bond)))) {
+      copy.setBondType(bond, OCL.Molecule.cBondTypeMetalLigand);
+    }
+  }
+  copy.ensureHelperArrays(OCL.Molecule.cHelperRings);
+  return copy;
+}
 
 /** Small shared OCL topology queries used by both bounded rule estimators. */
 export function maxBondOrderTo(molecule: OCL.Molecule, atom: number, element: number): number {

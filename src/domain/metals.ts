@@ -57,12 +57,11 @@ export function countedMetalAtoms(molecule: OCL.Molecule): number[] {
   return atoms;
 }
 
-/** Opening of the unsupported-element notice for a structure with a metal (normalizeStructure writes
- *  it; the tier step finds the notice by it). */
-export const METAL_NOTICE_PREFIX = "This predictor was not trained on ";
-
 /** Flag of a signal whose tier the step next to a metal lowered; the report then says "near a metal". */
 export const NEAR_METAL_FLAG = "near-metal";
+
+/** A typical-value estimate for an atom bonded directly to a metal; its report peak has low confidence. */
+export const METAL_BOUND_ESTIMATE_FLAG = "metal-bound-estimate";
 
 /** "Pt", "Pd and Pt", "Fe, Pd and Pt". */
 export function joinElementList(elements: readonly string[]): string {
