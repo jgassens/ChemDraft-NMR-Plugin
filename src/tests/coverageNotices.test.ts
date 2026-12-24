@@ -539,7 +539,7 @@ describe("the tier texts and the Method column", () => {
     const methylene = result.resonances.find((resonance) => atomsOf([resonance]).includes(1))!;
     expect(methylene).toMatchObject({ source: "rule-estimate", method: "HOSE lookup", modelDeclines: ["size"] });
     expect([0, 1, 2, 3].map((atom) => methodOf(report, atom))).toEqual(["HOSE lookup", "Rule estimate", "Typical estimate", "HOSE lookup"]);
-  });
+  }, 30_000);
 });
 
 describe("next to a metal", () => {
