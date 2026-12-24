@@ -15,12 +15,14 @@ import type {
 import { PROTON_HIGH_DISPERSION_CROSS_CHECK_PPM } from "../../domain/contracts";
 import { NmrError, NmrErrorCodes } from "../../domain/errors";
 import { fingerprintStructureInput } from "../../domain/fingerprint";
-import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../../domain/warnings";
+import { nmrWarning, NmrWarningCodes, type NmrWarningCode } from "../../domain/warnings";
 import { nucleusLabel } from "../../domain/nucleusLabel";
 import { normalizeStructure } from "../../application/normalizeStructure";
+import { applyMetalProximityTiers } from "../../application/metalProximity";
+import type { PendingNotice, PredictionDraft } from "../../application/coverageNotices";
 import { computeMultiplet, reportedProtonCouplingHz } from "./coupling";
 import { MAX_SPHERES } from "./environmentCode";
-import { attachedDeuteriumAtoms, isDeuterium, protonCount } from "./hydrogenIsotopes";
+import { attachedDeuteriumAtoms, isDeuterium, protiumCount, protonCount } from "./hydrogenIsotopes";
 import { estimateCarbonShiftWithApplicability } from "./functionalGroupFallback";
 import { estimateProtonIncrement } from "./incrementEstimator";
 import type { CompiledNmrDatabase, NmrDatabaseEntry, NmrDatabaseProvenance } from "./localDatabase";
@@ -32,6 +34,7 @@ import {
   type ProductionLookupContext
 } from "./productionLookup";
 import { buildStructureDepiction } from "./structureDepiction";
+import { finishPrediction } from "../typical/addTypicalEstimates";
 import bundledPhosphorusDatabase from "./ilm-nmr-p31.database.json";
 import bundledDatabase from "./nmrshiftdb2.database.json";
 
@@ -42,24 +45,23 @@ export interface OclHosePredictorOptions {
   database?: CompiledNmrDatabase;
   /** Overrides the bundled ³¹P table. Pass null to run without a ³¹P table. */
   phosphorusDatabase?: CompiledNmrDatabase | null;
+  /** Default true: fill uncovered atoms with typical-value estimates. */
+  typicalEstimates?: boolean;
   now?: () => string;
-}
-
-interface PredictionCounts {
-  estimated: number;
-  omitted: number;
 }
 
 type Statistic = NmrPredictionOptions["statistic"];
 
 /**
  * Derive local OCL environments, search the bundled HOSE tables deepest-first, and disclose thin
- * matches. For ¹H and ¹³C, unmatched environments can use applicable rule estimates. A stable
- * warning identifies omitted environments. All output remains serializable worker/store data.
+ * matches. For ¹H and ¹³C, unmatched environments can use applicable rule estimates. A final step
+ * fills any remaining requested class with a typical-value estimate and writes the notices.
+ * All output remains serializable worker/store data.
  */
 export class OclHosePredictor implements NmrPredictor {
   private readonly database: CompiledNmrDatabase;
   private readonly phosphorusDatabase: CompiledNmrDatabase | null;
+  private readonly typicalEstimates: boolean;
   private readonly now: () => string;
 
   constructor(options: OclHosePredictorOptions = {}) {
@@ -67,6 +69,7 @@ export class OclHosePredictor implements NmrPredictor {
     this.phosphorusDatabase = options.phosphorusDatabase === undefined
       ? (bundledPhosphorusDatabase as unknown as CompiledNmrDatabase)
       : options.phosphorusDatabase;
+    this.typicalEstimates = options.typicalEstimates ?? true;
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
@@ -92,8 +95,17 @@ export class OclHosePredictor implements NmrPredictor {
   }
 
   async predict(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
+    const { draft, molecule, context } = this.predictDraft(request, signal);
+    return finishPrediction(draft, molecule, context, dedupeNuclei(request.nuclei), this.typicalEstimates);
+  }
+
+  /** The lookup and rule signals with their open reasons and the parsed structure, for a predictor that
+   *  still adds signals of its own. */
+  predictDraft(request: NmrPredictionRequest, signal?: AbortSignal): {
+    draft: PredictionDraft; molecule: OCL.Molecule; context: ProductionLookupContext;
+  } {
     throwIfAborted(signal);
-    const { molecule, normalized } = normalizeStructure(request.structure);
+    const { molecule, notices, drawnMolecule } = normalizeStructure(request.structure);
     const maxSpheres = Math.max(
       1,
       ...(request.options.hoseLevels.length ? request.options.hoseLevels : [MAX_SPHERES])
@@ -101,9 +113,8 @@ export class OclHosePredictor implements NmrPredictor {
 
     // Normalization warnings describe chemistry the parser preserved but the predictor cannot fully
     // model. They must survive into the final result rather than being discarded at this boundary.
-    const warnings: NmrPredictionWarning[] = [...normalized.warnings];
+    const warnings: PendingNotice[] = [...notices];
     const resonances: NmrResonance[] = [];
-    const totals: PredictionCounts = { estimated: 0, omitted: 0 };
     const lookupContext = prepareProductionLookup(molecule, maxSpheres);
     const nuclei = dedupeNuclei(request.nuclei);
     const deuteratedCarbons: number[] = [];
@@ -135,7 +146,6 @@ export class OclHosePredictor implements NmrPredictor {
       });
     }
     const disclosureState: ResonanceDisclosureState = { heavyAtomDiastereotopyAttempted: false };
-    let omittedPhosphorus = 0;
 
     for (const nucleus of nuclei) {
       throwIfAborted(signal);
@@ -148,71 +158,18 @@ export class OclHosePredictor implements NmrPredictor {
           warnings.push(nmrWarning(NmrWarningCodes.PhosphorusDatabaseNotInstalled, "³¹P database not installed"));
           continue;
         }
-        omittedPhosphorus = predictPhosphorus(
-          this.phosphorusDatabase, lookupContext, request.options.statistic, resonances, warnings
-        );
+        predictPhosphorus(this.phosphorusDatabase, lookupContext, request.options.statistic, resonances, warnings);
+      } else if (nucleus === "13C") {
+        predictCarbon(this.database, lookupContext, request.options.statistic, resonances, warnings);
       } else {
-        const counts =
-          nucleus === "13C"
-            ? predictCarbon(
-                this.database,
-                molecule,
-                lookupContext,
-                request.options.statistic,
-                resonances,
-                warnings
-              )
-            : predictProton(
-                this.database,
-                molecule,
-                lookupContext,
-                request,
-                resonances,
-                warnings,
-                hydrogenDiastereotopy
-              );
-        totals.estimated += counts.estimated;
-        totals.omitted += counts.omitted;
+        predictProton(this.database, molecule, lookupContext, request, resonances, warnings, hydrogenDiastereotopy);
       }
       discloseResonanceLimitations(
         molecule, nucleus, resonances.slice(resonanceStart), warnings, request.options.ignoreLabileHydrogens, disclosureState
       );
     }
 
-    if (totals.estimated > 0) {
-      const estimates = resonances.filter((resonance) => resonance.source === "rule-estimate");
-      const estimateAtoms = (values: readonly NmrResonance[]): number[] =>
-        [...new Set(values.flatMap((resonance) => resonance.atomRefs.map((ref) => ref.sourceAtomIndex)))]
-          .sort((a, b) => a - b);
-      const atomIndices = estimateAtoms(estimates);
-      const atomLists = nuclei.flatMap((nucleus) => {
-        const atoms = estimateAtoms(estimates.filter((resonance) => resonance.nucleus === nucleus));
-        return atoms.length ? [`${nucleusLabel(nucleus)} ${nucleus === "1H" ? "host atoms" : "atoms"} ${atoms.join(", ")}`] : [];
-      });
-      warnings.push(
-        nmrWarning(
-          NmrWarningCodes.RuleEstimated,
-          `${totals.estimated} resonance(s) had no database match and are shown as rule estimates (est.): ${atomLists.join("; ")}. Atom indices are zero-based; ¹H indices identify the host atom.`,
-          { severity: "warning", atomIndices }
-        )
-      );
-    }
-    if (totals.omitted > 0) {
-      warnings.push(
-        nmrWarning(
-          NmrWarningCodes.PartialPrediction,
-          `${totals.omitted} unmatched atom environment(s) were omitted because no applicable rule estimate exists.`,
-          { severity: "warning", details: { omittedEnvironmentCount: totals.omitted } }
-        )
-      );
-    }
-    if (omittedPhosphorus > 0 && resonances.length > 0) {
-      warnings.push(nmrWarning(
-        NmrWarningCodes.PartialPrediction,
-        `${omittedPhosphorus} phosphorus atom(s) were omitted because no ³¹P database environment matched.`,
-        { details: { omittedEnvironmentCount: omittedPhosphorus, nucleus: "31P" } }
-      ));
-    }
+    warnings.push({ reason: "summary" });
 
     const phosphorusOnly = nuclei.length === 1 && nuclei[0] === "31P";
     const phosphorusProvenance = nuclei.includes("31P") ? this.phosphorusDatabase?.provenance : undefined;
@@ -221,7 +178,9 @@ export class OclHosePredictor implements NmrPredictor {
       ? referenceDatabase(primary)
       : { version: this.database.provenance.version, dataVersion: undefined };
 
-    return {
+    // Next to a metal, tiers are lowered by distance (a separate step; a structure without a metal
+    // gets this object unchanged).
+    const result = applyMetalProximityTiers({
       schemaVersion: "1",
       sourceFingerprint: request.sourceFingerprint || fingerprintStructureInput(request.structure),
       backend: {
@@ -233,10 +192,12 @@ export class OclHosePredictor implements NmrPredictor {
         ...(!phosphorusOnly && phosphorusProvenance ? { phosphorusDatabase: referenceDatabase(phosphorusProvenance) } : {})
       },
       resonances,
-      warnings,
+      warnings: [],
       generatedAt: this.now(),
-      depiction: buildStructureDepiction(molecule)
-    };
+      // The picture is the structure as drawn (dative bonds and hydrogen counts as parsed).
+      depiction: buildStructureDepiction(drawnMolecule ?? molecule)
+    }, molecule);
+    return { draft: { result, notices: warnings }, molecule, context: lookupContext };
   }
 }
 
@@ -255,7 +216,7 @@ export function discloseResonanceLimitations(
   molecule: OCL.Molecule,
   nucleus: NmrNucleus,
   nucleusResonances: readonly NmrResonance[],
-  warnings: NmrPredictionWarning[],
+  warnings: PendingNotice[],
   ignoreLabileHydrogens: boolean,
   state: ResonanceDisclosureState = { heavyAtomDiastereotopyAttempted: false }
 ): void {
@@ -314,9 +275,8 @@ function predictPhosphorus(
   lookupContext: ProductionLookupContext,
   statistic: Statistic,
   resonances: NmrResonance[],
-  warnings: NmrPredictionWarning[]
-): number {
-  let omitted = 0;
+  warnings: PendingNotice[]
+): void {
   for (const atoms of lookupContext.phosphorusClasses) {
     const { match, codes } = lookupProductionEnvironment(database, lookupContext, "31P", atoms[0]);
     if (match) {
@@ -324,15 +284,9 @@ function predictPhosphorus(
         "31P", match, statistic, atoms, atoms.length, atoms.map(() => ({ element: "P", count: 1 })), warnings
       ));
     } else {
-      omitted += atoms.length;
-      warnings.push(nmrWarning(
-        NmrWarningCodes.NoFragmentMatch,
-        `No ³¹P database match for atom${atoms.length === 1 ? "" : "s"} ${atoms.join(", ")}; the resonance was omitted.`,
-        { atomIndices: [...atoms], details: { nucleus: "31P", environmentCode: codes[0] } }
-      ));
+      warnings.push({ reason: "no-match", nucleus: "31P", atoms, environmentCode: codes[0] });
     }
   }
-  return omitted;
 }
 
 /** Disclose geminal and heteroatom vicinal paths, which the H–D estimator omits.
@@ -341,7 +295,7 @@ function predictPhosphorus(
 function warnUnmodelledDeuteriumCoupling(
   molecule: OCL.Molecule,
   resonances: readonly NmrResonance[],
-  warnings: NmrPredictionWarning[]
+  warnings: PendingNotice[]
 ): void {
   const atomIndices = [...new Set(resonances.flatMap((resonance) =>
     resonance.atomRefs.map((ref) => ref.sourceAtomIndex)
@@ -376,7 +330,7 @@ function warnUnmodelledDeuteriumCoupling(
 function warnLongRangeDeuteriumCoupling(
   molecule: OCL.Molecule,
   resonances: readonly NmrResonance[],
-  warnings: NmrPredictionWarning[]
+  warnings: PendingNotice[]
 ): void {
   const deuteriumHosts: number[] = [];
   for (let atom = 0; atom < molecule.getAllAtoms(); atom += 1) {
@@ -402,15 +356,11 @@ function warnLongRangeDeuteriumCoupling(
 
 function predictCarbon(
   database: CompiledNmrDatabase,
-  molecule: OCL.Molecule,
   lookupContext: ProductionLookupContext,
   statistic: Statistic,
   resonances: NmrResonance[],
-  warnings: NmrPredictionWarning[]
-): PredictionCounts {
-  let estimated = 0;
-  let omitted = 0;
-
+  warnings: PendingNotice[]
+): void {
   for (const atoms of lookupContext.carbonClasses) {
     const lookup = lookupProductionEnvironment(database, lookupContext, "13C", atoms[0]);
     const representative = lookup.representativeAtom;
@@ -434,11 +384,9 @@ function predictCarbon(
     const code = codes[codes.length - 1];
     const estimate = estimateCarbonShiftWithApplicability(lookupContext._shiftMolecule, lookupContext._inputToShift[representative]);
     if (!estimate.applicable) {
-      omitted += atoms.length;
-      warnOmitted(warnings, "13C", atoms, code, estimate.reason);
+      warnings.push({ reason: "no-match", nucleus: "13C", atoms, environmentCode: code, ruleReason: estimate.reason });
       continue;
     }
-    estimated += 1;
     resonances.push(
       buildEstimatedResonance(
         "13C",
@@ -451,7 +399,6 @@ function predictCarbon(
       )
     );
   }
-  return { estimated, omitted };
 }
 
 function predictProton(
@@ -460,12 +407,10 @@ function predictProton(
   lookupContext: ProductionLookupContext,
   request: NmrPredictionRequest,
   resonances: NmrResonance[],
-  warnings: NmrPredictionWarning[],
+  warnings: PendingNotice[],
   hydrogenDiastereotopy: ComponentLocalHydrogenDiastereotopy | undefined
-): PredictionCounts {
-  let estimated = 0;
-  let omitted = 0;
-  let omittedLabile = 0;
+): void {
+  const labile = { atoms: [] as number[], protonCounts: [] as number[] };
 
   const potentiallyDiastereotopic = potentiallyDiastereotopicMethyleneAtoms(
     molecule,
@@ -493,7 +438,8 @@ function predictProton(
       LABILE_HYDROGEN_HOSTS.has(molecule.getAtomicNo(representative)) &&
       request.options.ignoreLabileHydrogens
     ) {
-      omittedLabile += protonCounts.reduce((sum, count) => sum + count, 0);
+      labile.atoms.push(...atoms);
+      labile.protonCounts.push(...atoms.map((atom) => protiumCount(molecule, atom)));
       continue;
     }
     const codes = lookup.codes;
@@ -525,11 +471,9 @@ function predictProton(
     const code = codes[codes.length - 1];
     const estimate = estimateProtonIncrement(lookupContext._shiftMolecule, lookupContext._inputToShift[representative]);
     if (!estimate.applicable) {
-      omitted += atoms.length;
-      warnOmitted(warnings, "1H", atoms, code, estimate.reason);
+      warnings.push({ reason: "no-match", nucleus: "1H", atoms, environmentCode: code, ruleReason: estimate.reason });
       continue;
     }
-    estimated += 1;
     resonances.push(
       buildEstimatedResonance(
         "1H",
@@ -549,15 +493,7 @@ function predictProton(
     );
   }
 
-  if (omittedLabile > 0) {
-    warnings.push(
-      nmrWarning(NmrWarningCodes.LabileProtonOmitted, `${omittedLabile} exchangeable (labile) proton(s) were omitted.`, {
-        severity: "info"
-      })
-    );
-  }
-
-  return { estimated, omitted };
+  if (labile.atoms.length > 0) warnings.push({ reason: "labile", nucleus: "1H", ...labile });
 }
 
 /** Independent additive comparison. Applicability determines whether a value is available; the
@@ -614,7 +550,7 @@ function warnPotentiallyDiastereotopicMethyls(
   molecule: OCL.Molecule,
   nucleus: NmrNucleus,
   resonances: readonly NmrResonance[],
-  warnings: NmrPredictionWarning[]
+  warnings: PendingNotice[]
 ): ReadonlySet<number> {
   const atomsInStereogenicComponents = stereogenicComponentAtoms(molecule);
 
@@ -668,7 +604,7 @@ function warnStereochemicallyDistinctMergedClasses(
   nucleus: NmrNucleus,
   resonances: readonly NmrResonance[],
   specificallyWarnedMethylAtoms: ReadonlySet<number>,
-  warnings: NmrPredictionWarning[],
+  warnings: PendingNotice[],
   diastereotopicIds: readonly (string | undefined)[]
 ): void {
   const disclosedAtoms = new Set<number>();
@@ -840,7 +776,7 @@ function assertComponentAtomMapping(
 function warnLikelySecondOrderPatterns(
   molecule: OCL.Molecule,
   resonances: readonly NmrResonance[],
-  warnings: NmrPredictionWarning[],
+  warnings: PendingNotice[],
   ignoreLabileHydrogens: boolean
 ): void {
   const { protonHosts, spinSystemByHost } = protonSpinSystems(
@@ -955,7 +891,7 @@ function protonSpinSystems(
 /** Disclosure calculations are advisory. If OCL cannot complete one, preserve the shifts and state
  * plainly which check was unavailable rather than turning a useful prediction into an exception. */
 function runDisclosureCheck<T>(
-  warnings: NmrPredictionWarning[],
+  warnings: PendingNotice[],
   check: string,
   analyze: () => T
 ): T | undefined {
@@ -1012,29 +948,22 @@ function buildResonance(
   atoms: readonly number[],
   equivalentNuclei: number,
   refs: readonly { element: string; count: number }[],
-  warnings: NmrPredictionWarning[],
+  warnings: PendingNotice[],
   multiplet?: NmrMultiplet,
   crossCheck?: NmrResonance["crossCheck"]
 ): NmrResonance {
   const { entry, code } = match;
   const deltaPpm = shiftFor(entry, statistic);
+  const aboutValue = (code: NmrWarningCode, message: string): void => {
+    warnings.push({
+      reason: "lookup-value", nucleus, atoms, notice: nmrWarning(code, message, { severity: "info", atomIndices: [...atoms] })
+    });
+  };
   if (entry.n < SMALL_POPULATION_THRESHOLD) {
-    warnings.push(
-      nmrWarning(
-        NmrWarningCodes.SmallReferencePopulation,
-        `Only ${entry.n} reference shift(s) for ${nucleusLabel(nucleus)} ${deltaPpm} ppm.`,
-        { severity: "info", atomIndices: [...atoms] }
-      )
-    );
+    aboutValue(NmrWarningCodes.SmallReferencePopulation, `Only ${entry.n} reference shift(s) for ${nucleusLabel(nucleus)} ${deltaPpm} ppm.`);
   }
   if (entry.sphere <= 1) {
-    warnings.push(
-      nmrWarning(
-        NmrWarningCodes.LowHoseSphereMatch,
-        `${nucleusLabel(nucleus)} ${deltaPpm} ppm matched only a 1-sphere environment; confidence is low.`,
-        { severity: "info", atomIndices: [...atoms] }
-      )
-    );
+    aboutValue(NmrWarningCodes.LowHoseSphereMatch, `${nucleusLabel(nucleus)} ${deltaPpm} ppm matched only a 1-sphere environment; confidence is low.`);
   }
 
   return {
@@ -1082,28 +1011,6 @@ function buildEstimatedResonance(
   };
   if (multiplet) resonance.multiplet = multiplet;
   return resonance;
-}
-
-function warnOmitted(
-  warnings: NmrPredictionWarning[],
-  nucleus: NmrNucleus,
-  atoms: readonly number[],
-  code: string,
-  reason: string
-): void {
-  warnings.push(
-    nmrWarning(
-      NmrWarningCodes.NoFragmentMatch,
-      `No ${nucleusLabel(nucleus)} database match or applicable rule estimate for atom${atoms.length === 1 ? "" : "s"} ${atoms.join(
-        ", "
-      )}; the resonance was omitted (${reason}).`,
-      {
-        severity: "warning",
-        atomIndices: [...atoms],
-        details: { nucleus, environmentCode: code, estimateInapplicableReason: reason }
-      }
-    )
-  );
 }
 
 function dedupeNuclei(nuclei: readonly NmrNucleus[]): NmrNucleus[] {

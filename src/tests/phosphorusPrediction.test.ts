@@ -25,6 +25,7 @@ import { parseNmredataRecords } from "../providers/ocl/nmredata";
 import { MEASURED_ACCURACY, PHOSPHORUS_MEASURED_ACCURACY } from "../providers/ocl/measuredAccuracy";
 import { OclHosePredictor } from "../providers/ocl/OclHosePredictor";
 import { prepareProductionLookup, productionEnvironmentCodes } from "../providers/ocl/productionLookup";
+import { typicalShiftEstimate } from "../providers/typical/typicalShiftEstimate";
 import { composePredictionReport } from "../report/composePredictionReport";
 import baselines from "./fixtures/noDeuteriumOutput.json";
 
@@ -216,20 +217,29 @@ describe("31P HOSE prediction", () => {
     expect(result.resonances[0].crossCheck).toBeUndefined();
   });
 
-  it("omits an unmatched P atom and assigns no shift", async () => {
+  it("gives an unmatched P atom a marked typical estimate", async () => {
     const predictor = new OclHosePredictor({ phosphorusDatabase: database(oneAssigned) });
     const result = await predictor.predict(request("PCl"));
-    expect(result.resonances).toEqual([]);
-    expect(result.warnings).toContainEqual(expect.objectContaining({ code: NmrWarningCodes.NoFragmentMatch, atomIndices: [0] }));
-    expect(determineAnalysisStatus(result)).toBe("failed");
+    expect(result.resonances).toHaveLength(1);
+    expect(result.resonances[0]).toMatchObject({ source: "typical-estimate", estimateKind: "P(III)/halogen/one" });
+    expect(result.resonances[0].range).toBeDefined();
+    expect(result.resonances[0].basis).toBeTruthy();
+    expect(result.warnings).toContainEqual(expect.objectContaining({ code: NmrWarningCodes.TypicalEstimated, atomIndices: [0] }));
+    const noMatch = result.warnings.find((warning) => warning.code === NmrWarningCodes.NoFragmentMatch);
+    expect(noMatch?.message).toContain("typical-value estimate is shown");
+    expect(noMatch?.message).not.toMatch(/omitted|no shift is shown/i);
+    expect(determineAnalysisStatus(result)).toBe("partial");
   });
 
-  it("produces a partial result when one P matches and one is omitted", async () => {
+  it("keeps a matched P value unchanged and adds a typical estimate for the unmatched class", async () => {
     const predictor = new OclHosePredictor({ phosphorusDatabase: database(oneAssigned) });
     const result = await predictor.predict(request("PC.PCl"));
-    expect(result.resonances.map(({ id, deltaPpm }) => [id, deltaPpm])).toEqual([["p-0", -7.5]]);
-    expect(result.warnings).toContainEqual(expect.objectContaining({ code: NmrWarningCodes.NoFragmentMatch, atomIndices: [2] }));
-    expect(result.warnings.map(({ code }) => code)).toContain(NmrWarningCodes.PartialPrediction);
+    expect(result.resonances.map(({ id, deltaPpm }) => [id, deltaPpm])).toEqual([["p-0", -7.5], ["p-typ-2", typicalShiftEstimate("31P", "P(III)/halogen/one").positionPpm]]);
+    expect(result.resonances[0].evidence).toMatchObject({ method: "hose-fragment", matchedSphere: 4, sampleCount: 1 });
+    expect(result.warnings).toContainEqual(expect.objectContaining({ code: NmrWarningCodes.TypicalEstimated, atomIndices: [2] }));
+    const noMatch = result.warnings.find((warning) => warning.code === NmrWarningCodes.NoFragmentMatch);
+    expect(noMatch?.message).toContain("typical-value estimate is shown");
+    expect(noMatch?.message).not.toMatch(/omitted|no shift is shown/i);
     expect(determineAnalysisStatus(result)).toBe("partial");
   });
 
@@ -237,7 +247,8 @@ describe("31P HOSE prediction", () => {
     const predictor = new OclHosePredictor({ phosphorusDatabase: null });
     const result = await predictor.predict(request("CP"));
     expect(predictor.getCapabilities().nuclei).not.toContain("31P");
-    expect(result.resonances).toEqual([]);
+    expect(result.resonances).toHaveLength(1);
+    expect(result.resonances[0]).toMatchObject({ source: "typical-estimate", estimateKind: "P(III)/R2PH-RPH2/primary" });
     expect(result.warnings).toContainEqual(expect.objectContaining({
       code: NmrWarningCodes.PhosphorusDatabaseNotInstalled,
       message: "³¹P database not installed"
@@ -257,13 +268,19 @@ describe("31P HOSE prediction", () => {
     }
   });
 
-  it("preserves the serialized 1H/13C result from the existing ethanol baseline with the bundled P table", async () => {
+  it("preserves the old ethanol bytes in raw mode and adds only the missing OH estimate by default", async () => {
     const baseline = baselines[0];
-    const predictor = new OclHosePredictor({ now: () => "t" });
-    const result = await predictor.predict({
-      structure: baseline.structure as ChemicalStructureInput, nuclei: ["1H", "13C"], options, sourceFingerprint: "regression"
-    });
-    expect(createHash("sha256").update(JSON.stringify(result)).digest("hex")).toBe(baseline.resultSha256);
+    const input = {
+      structure: baseline.structure as ChemicalStructureInput, nuclei: ["1H", "13C"] as const, options, sourceFingerprint: "regression"
+    };
+    const raw = await new OclHosePredictor({ typicalEstimates: false, now: () => "t" }).predict(input);
+    expect(createHash("sha256").update(JSON.stringify(raw)).digest("hex")).toBe(baseline.resultSha256);
+
+    const result = await new OclHosePredictor({ now: () => "t" }).predict(input);
+    for (const old of raw.resonances) expect(result.resonances.find((resonance) => resonance.id === old.id)).toEqual(old);
+    const added = result.resonances.filter((resonance) => !raw.resonances.some((old) => old.id === resonance.id));
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ source: "typical-estimate", nucleus: "1H", estimateKind: "on-O/other" });
   });
 });
 

@@ -16,9 +16,36 @@ import baselines from "./fixtures/noDeuteriumOutput.json";
 
 const options = { statistic: "median" as const, hoseLevels: [4, 3, 2, 1], ignoreLabileHydrogens: true };
 const predictor = new OclHosePredictor({ now: () => "t" });
+const predictorWithoutTypical = new OclHosePredictor({ now: () => "t", typicalEstimates: false });
 
 function predict(value: string, nuclei: readonly NmrNucleus[] = ["1H", "13C"], format: ChemicalStructureInput["format"] = "smiles") {
   return predictor.predict({ structure: { format, value }, nuclei, options, sourceFingerprint: "regression" });
+}
+
+function predictWithoutTypical(value: string, nuclei: readonly NmrNucleus[] = ["1H", "13C"], format: ChemicalStructureInput["format"] = "smiles") {
+  return predictorWithoutTypical.predict({ structure: { format, value }, nuclei, options, sourceFingerprint: "regression" });
+}
+
+async function expectPreviousSignalsPlusOneTypicalOH(
+  value: string,
+  nuclei: readonly NmrNucleus[] = ["1H", "13C"],
+  format: ChemicalStructureInput["format"] = "smiles"
+) {
+  const [result, before] = await Promise.all([
+    predict(value, nuclei, format),
+    predictWithoutTypical(value, nuclei, format)
+  ]);
+  expect(result.resonances.slice(0, before.resonances.length)).toEqual(before.resonances);
+  const added = result.resonances.slice(before.resonances.length);
+  expect(added).toHaveLength(1);
+  expect(added[0]).toMatchObject({
+    nucleus: "1H", source: "typical-estimate", estimateKind: "on-O/other"
+  });
+  expect(added[0].equivalentNuclei).toBeGreaterThan(0);
+  expect(added[0].range).toBeDefined();
+  expect(added[0].basis).toBeTruthy();
+  expect(added[0].multiplet).toBeUndefined();
+  return { result, before, estimate: added[0] };
 }
 
 function resonanceAt(result: NmrPredictionResult, atom: number, nucleus: NmrNucleus = "1H") {
@@ -101,12 +128,13 @@ describe("first-order ¹H–²H coupling", () => {
     }
   });
 
-  it("ethanol-1,1-d2 gives a methyl quintet and no ¹H signal at CD2", async () => {
-    const result = await predict("CC([2H])([2H])O");
+  it("ethanol-1,1-d2 gives a methyl quintet, no ¹H signal at CD2, and a separate OH estimate", async () => {
+    const { result } = await expectPreviousSignalsPlusOneTypicalOH("CC([2H])([2H])O");
     const protons = result.resonances.filter((resonance) => resonance.nucleus === "1H");
-    expect(protons).toHaveLength(1);
+    expect(protons).toHaveLength(2);
     expect(protons[0]).toMatchObject({ equivalentNuclei: 3, multiplet: { label: "quint" } });
     expect(protons[0].atomRefs.map((ref) => ref.sourceAtomIndex)).toEqual([0]);
+    expect(protons.some((resonance) => resonance.atomRefs.some((ref) => ref.sourceAtomIndex === 1))).toBe(false);
   });
 
   it("nests H–H and H–D splitting for CH3–CHD2 without counting D as ¹H", async () => {
@@ -174,9 +202,9 @@ describe("first-order ¹H–²H coupling", () => {
   );
 
   it("keeps source assignments when explicit D precedes heavy atoms and ordinary H is also explicit", async () => {
-    const result = await predict("[2H]C([2H])([2H])C([H])([H])O");
+    const { result } = await expectPreviousSignalsPlusOneTypicalOH("[2H]C([2H])([2H])C([H])([H])O");
     const protons = result.resonances.filter((resonance) => resonance.nucleus === "1H");
-    expect(protons).toHaveLength(1);
+    expect(protons).toHaveLength(2);
     expect(protons[0]).toMatchObject({ equivalentNuclei: 2, multiplet: { label: "sept" } });
     const molecule = OCL.Molecule.fromSmiles("[2H]C([2H])([2H])C([H])([H])O");
     molecule.ensureHelperArrays(OCL.Molecule.cHelperRings);
@@ -187,8 +215,8 @@ describe("first-order ¹H–²H coupling", () => {
 
   it("accepts V3000 mass-2 hydrogen atoms", async () => {
     const molfile = OCL.Molecule.fromSmiles("CC([2H])([2H])O").toMolfileV3();
-    const result = await predict(molfile, ["1H"], "molfile-v3000");
-    expect(result.resonances).toHaveLength(1);
+    const { result } = await expectPreviousSignalsPlusOneTypicalOH(molfile, ["1H"], "molfile-v3000");
+    expect(result.resonances).toHaveLength(2);
     expect(result.resonances[0]).toMatchObject({ equivalentNuclei: 3, multiplet: { label: "quint" } });
   });
 
@@ -213,9 +241,14 @@ describe("first-order ¹H–²H coupling", () => {
     const figure = report.sections.find((section) => section.kind === "linkedFigure");
     if (!figure || figure.kind !== "linkedFigure") throw new Error("Missing linked figure");
     const peaks = figure.spectrum.peaks;
-    expect(peaks).toHaveLength(3); // two symmetric pairs and a central singlet
-    expect(peaks.every((peak) => peak.ppm === result.resonances[0].deltaPpm && peak.atomIndices[0] === 0)).toBe(true);
-    const lines = hostLines(peaks, 400);
+    const methylPeaks = peaks.filter((peak) => peak.atomIndices.includes(0));
+    expect(methylPeaks).toHaveLength(3); // two symmetric pairs and a central singlet
+    expect(methylPeaks.every((peak) => peak.ppm === result.resonances[0].deltaPpm && peak.atomIndices[0] === 0)).toBe(true);
+    const ohPeaks = peaks.filter((peak) => !peak.atomIndices.includes(0));
+    expect(ohPeaks).toHaveLength(1);
+    expect(ohPeaks[0]).toMatchObject({ estimated: true, intensity: 1 });
+    expect(ohPeaks[0].label).toMatch(/^est\. /);
+    const lines = hostLines(methylPeaks, 400);
     expect(lines.map((line) => Math.round(line.intensity / lines[0].intensity))).toEqual([1, 2, 3, 2, 1]);
     expect(lines.reduce((sum, line) => sum + line.intensity, 0)).toBeCloseTo(3);
     expect(Math.abs((lines[1].ppm - lines[0].ppm) * 400 - 1.0745)).toBeLessThan(1e-9);
@@ -295,11 +328,73 @@ describe("unchanged output for structures without D", () => {
   // SHA-256 of complete serialized results, reports and SVGs for the bundled reference data.
   // Any byte change, including property order, atom ordering, shift values or H–H constants fails.
   const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-  it.each(baselines)("preserves all bytes for $structure.value", async (baseline) => {
-    const structure = baseline.structure as ChemicalStructureInput;
-    const result = await predict(structure.value, undefined, structure.format);
-    expect(digest(JSON.stringify(result))).toBe(baseline.resultSha256);
-    expect(digest(JSON.stringify(reportFor(result, structure)))).toBe(baseline.reportSha256);
-    expect(digest(renderStickSpectrumSvg(result))).toBe(baseline.svgSha256);
-  });
+  it.each(baselines.filter((baseline) => !["CCO", "OCCO"].includes(baseline.structure.value)))(
+    "preserves all bytes for $structure.value",
+    async (baseline) => {
+      const structure = baseline.structure as ChemicalStructureInput;
+      const result = await predict(structure.value, undefined, structure.format);
+      expect(digest(JSON.stringify(result))).toBe(baseline.resultSha256);
+      expect(digest(JSON.stringify(reportFor(result, structure)))).toBe(baseline.reportSha256);
+      expect(digest(renderStickSpectrumSvg(result))).toBe(baseline.svgSha256);
+    }
+  );
+
+  it.each(baselines.filter((baseline) => ["CCO", "OCCO"].includes(baseline.structure.value)))(
+    "keeps every previous signal byte-identical and adds only the OH estimate for $structure.value",
+    async (baseline) => {
+      const structure = baseline.structure as ChemicalStructureInput;
+      const { result, before, estimate } = await expectPreviousSignalsPlusOneTypicalOH(
+        structure.value, undefined, structure.format
+      );
+      expect(digest(JSON.stringify(before))).toBe(baseline.resultSha256);
+      expect(digest(JSON.stringify(reportFor(before, structure)))).toBe(baseline.reportSha256);
+      expect(digest(renderStickSpectrumSvg(before))).toBe(baseline.svgSha256);
+      expect(estimate.estimateKind).toBe("on-O/other");
+      expect(estimate.equivalentNuclei).toBe(structure.value === "OCCO" ? 2 : 1);
+      const { resonances: resultResonances, warnings: resultWarnings, ...resultRest } = result;
+      const { resonances: beforeResonances, warnings: beforeWarnings, ...beforeRest } = before;
+      expect(resultRest).toEqual(beforeRest);
+
+      const estimateWarningCodes = new Set<string>([
+        NmrWarningCodes.NoFragmentMatch,
+        NmrWarningCodes.PartialPrediction,
+        NmrWarningCodes.LabileProtonOmitted,
+        NmrWarningCodes.TypicalEstimated
+      ]);
+      expect(resultWarnings.filter((warning) => !estimateWarningCodes.has(warning.code)))
+        .toEqual(beforeWarnings.filter((warning) => !estimateWarningCodes.has(warning.code)));
+      expect(resultWarnings.filter((warning) => warning.code === NmrWarningCodes.TypicalEstimated)).toHaveLength(1);
+
+      const beforeReport = reportFor(before, structure);
+      const resultReport = reportFor(result, structure);
+      const beforeFigure = beforeReport.sections.find((section) => section.kind === "linkedFigure");
+      const resultFigure = resultReport.sections.find((section) => section.kind === "linkedFigure");
+      if (beforeFigure?.kind !== "linkedFigure" || resultFigure?.kind !== "linkedFigure") {
+        throw new Error("Missing linked figure");
+      }
+      for (const peak of beforeFigure.spectrum.peaks) {
+        expect(resultFigure.spectrum.peaks.find((candidate) => candidate.id === peak.id)).toEqual(peak);
+      }
+      expect(resultFigure.spectrum.peaks.find((peak) => peak.id === estimate.id)).toMatchObject({
+        estimated: true, intensity: estimate.equivalentNuclei
+      });
+
+      const beforeTable = beforeReport.sections.find((section) => section.kind === "table");
+      const resultTable = resultReport.sections.find((section) => section.kind === "table");
+      if (beforeTable?.kind !== "table" || resultTable?.kind !== "table") throw new Error("Missing shift table");
+      expect(resultTable.columns).toEqual(beforeTable.columns);
+      const resultRows = new Map(resultTable.rows.map((row) => [
+        `${row[0]}|${row[resultTable.columns.indexOf("Atoms")]}`, row
+      ]));
+      for (const row of beforeTable.rows) {
+        const key = `${row[0]}|${row[beforeTable.columns.indexOf("Atoms")]}`;
+        expect(resultRows.get(key)).toEqual(row);
+      }
+      const estimateRow = resultTable.rows.find((row) =>
+        row[resultTable.columns.indexOf("Atoms")] === estimate.atomRefs.map((ref) => ref.sourceAtomIndex).join(", ") &&
+        row[0] === "¹H"
+      );
+      expect(estimateRow?.[resultTable.columns.indexOf("Environment")]).toContain(estimate.basis);
+    }
+  );
 });

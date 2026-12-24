@@ -1,4 +1,4 @@
-import { isRuleEstimated, type NmrPredictionResult } from "../domain/contracts";
+import { isEstimated, type NmrPredictionResult } from "../domain/contracts";
 import { NmrWarningCodes } from "../domain/warnings";
 
 export type NmrAnalysisStatus = "complete" | "partial" | "failed";
@@ -17,6 +17,7 @@ export function determineAnalysisStatus(result: NmrPredictionResult): NmrAnalysi
     NmrWarningCodes.PhosphorusDatabaseNotInstalled,
     NmrWarningCodes.PartialPrediction,
     NmrWarningCodes.RuleEstimated,
+    NmrWarningCodes.TypicalEstimated,
     NmrWarningCodes.UnsupportedElement,
     NmrWarningCodes.ChargedStructure,
     NmrWarningCodes.IsotopeNotSupported,
@@ -29,7 +30,7 @@ export function determineAnalysisStatus(result: NmrPredictionResult): NmrAnalysi
     NmrWarningCodes.FluorineTypeNotPredicted
   ]);
   const partial =
-    result.resonances.some(isRuleEstimated) ||
+    result.resonances.some(isEstimated) ||
     result.warnings.some((warning) => partialWarningCodes.has(warning.code));
   return partial ? "partial" : "complete";
 }

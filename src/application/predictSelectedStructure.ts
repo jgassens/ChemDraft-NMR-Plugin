@@ -169,8 +169,10 @@ function analysisProvenanceMethod(result: NmrPredictionResult): string {
       resonance.evidence?.estimator?.id === "chemdraft.h1-additive-increment"
   );
   const hasRuleEstimate = result.resonances.some((resonance) => resonance.evidence?.method === "rule-estimated");
+  const hasTypicalEstimate = result.resonances.some((resonance) => resonance.evidence?.method === "typical-estimated");
   if (hasAdditiveIncrement) methods.push("additive-increment");
   if (hasRuleEstimate) methods.push("rule-estimated");
+  if (hasTypicalEstimate) methods.push("typical-estimated");
   return methods.join("+");
 }
 

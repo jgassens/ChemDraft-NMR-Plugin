@@ -11,6 +11,7 @@ import { NmrError, NmrErrorCodes } from "../../domain/errors";
 import { fingerprintStructureInput } from "../../domain/fingerprint";
 import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../../domain/warnings";
 import { nucleusLabel } from "../../domain/nucleusLabel";
+import { renderNotices } from "../../application/coverageNotices";
 import { normalizeStructure } from "../../application/normalizeStructure";
 import {
   collectCarbonEnvironments,
@@ -62,9 +63,9 @@ export class FixtureHosePredictor implements NmrPredictor {
 
   async predict(request: NmrPredictionRequest, signal?: AbortSignal): Promise<NmrPredictionResult> {
     throwIfAborted(signal);
-    const { molecule, normalized } = normalizeStructure(request.structure);
+    const { molecule, notices } = normalizeStructure(request.structure);
 
-    const warnings: NmrPredictionWarning[] = [...normalized.warnings];
+    const warnings: NmrPredictionWarning[] = [];
     const resonances: NmrResonance[] = [];
     let unmatchedAtoms = 0;
 
@@ -109,7 +110,7 @@ export class FixtureHosePredictor implements NmrPredictor {
         method: "fixture-fragment"
       },
       resonances,
-      warnings,
+      warnings: [...renderNotices(notices, { resonances, nuclei: request.nuclei }), ...warnings],
       generatedAt: this.now()
     };
   }

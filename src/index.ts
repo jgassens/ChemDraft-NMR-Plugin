@@ -96,11 +96,11 @@ export {
 } from "./providers/gnn/modelRelease";
 export {
   F19_MULTIPLE_ENVIRONMENTS_MESSAGE,
-  f19TypeNotPredictedMessage,
   predictFluorine,
   type F19AssetLoader,
   type FluorinePredictionOutcome
 } from "./providers/gnn/f19/predictFluorine";
+export { f19TypeNotPredictedMessage } from "./application/coverageNotices";
 export {
   assessNode,
   gnnTier,

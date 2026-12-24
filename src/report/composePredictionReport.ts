@@ -6,7 +6,7 @@ import type {
   PluginSelectedMolecule
 } from "@chemdraft/plugin-api";
 
-import { isRuleEstimated, PROTON_HIGH_DISPERSION_CROSS_CHECK_PPM } from "../domain/contracts";
+import { isEstimated, isRuleEstimated, isTypicalEstimated, PROTON_HIGH_DISPERSION_CROSS_CHECK_PPM } from "../domain/contracts";
 import type {
   NmrNucleus,
   NmrPredictionModel,
@@ -33,10 +33,14 @@ import {
   HD_ESTIMATE_LABEL,
   HH_ESTIMATE_CAPTION_SENTENCE,
   RULE_ESTIMATE_MARKER,
+  RULE_ESTIMATE_METHOD_LABEL,
   SPLIT_HALF_METHOD_LABELS
 } from "./labels";
 import { NmrWarningCodes } from "../domain/warnings";
+import { joinElementList, METAL_BOUND_ESTIMATE_FLAG, NEAR_METAL_FLAG } from "../domain/metals";
 import { deuteriumMultipletComponents, hasDeuteriumCoupling } from "./deuteriumMultiplet";
+import { TYPICAL_SHIFTS_DATA_CREDIT } from "../providers/typical/dataLicense";
+import { groupTypicalEstimates, typicalEstimateLabel } from "./typicalEstimateDisplay";
 
 const PANEL_TITLE = "NMR Prediction";
 const SYNTHETIC_DISCLAIMER =
@@ -65,8 +69,8 @@ const GNN_NOTE =
   "the GNN declined or was unavailable.";
 /** ¹⁹F scope, stated wherever a ¹⁹F result is shown (docs/f19-benchmark.md §6). */
 const F19_SCOPE =
-  "¹⁹F prediction is CF3 only in this version: it covers molecules whose fluorine atoms form one environment of type CF3. " +
-  "Every other fluorine type, and every molecule with more than one fluorine environment, gets no ¹⁹F shift.";
+  "The ¹⁹F model and HOSE lookup are CF3 only in this version: they cover molecules whose fluorine atoms form one environment of type CF3. " +
+  "Every other fluorine type, and every molecule with more than one fluorine environment, gets no model or lookup value.";
 const F19_NOTE =
   `${F19_SCOPE} Shifts labeled GNN prediction come from a graph neural network trained on NMRexp ¹⁹F data (CC BY 4.0), ` +
   "run locally from the model file bundled with this plugin. Its tier (high, medium, low) compares the GNN with the HOSE " +
@@ -74,6 +78,15 @@ const F19_NOTE =
   "the training data; tiers are names, not probabilities. Shifts labeled HOSE lookup are NMRexp-derived reference statistics " +
   "shown where the GNN declined or was unavailable.";
 const F19_NO_RESULT_NOTE = `No ¹⁹F shift is shown. ${F19_SCOPE} See the notices.`;
+const F19_TYPICAL_NOTE =
+  "¹⁹F GNN and HOSE lookup values remain limited to one CF3 environment. Fluorine classes outside that scope, or without a model or lookup value, are drawn as typical-value estimates (est.) with a range and basis, not as matches.";
+const TYPICAL_ESTIMATE_NOTE =
+  "Typical-value estimates (est. with a range) fill otherwise missing classes. They are not matches: the peak label gives the range and the table gives the range and basis.";
+const TYPICAL_CAPTION_SENTENCE =
+  " Peaks labeled est. value (low to high) are typical-value estimates; the brackets give the range.";
+const RULE_BESIDE_TYPICAL_CAPTION_SENTENCE = " Peaks labeled value est., without a range, are rule estimates.";
+const MERGED_CAPTION_SENTENCE =
+  " A peak marked ×N draws several equal typical-value estimates as one: its height counts the N nuclei behind them and is not a measured integral.";
 const SPLIT_NOTE =
   "Rows whose method reads rule estimate (GNN mean) or rule estimate (HOSE mean) are the two halves of a diastereotopic CH₂: " +
   "a rule-of-thumb split placed symmetrically around the predicted shift for the pair, which is the GNN prediction or HOSE " +
@@ -152,12 +165,12 @@ export function composePredictionReport(
 
   if (result.resonances.length > 0) {
     sections.push(...estimateProvenanceSections(result));
-    // ³¹P and ¹⁹F get spectra of their own when they share a result with other nuclei.
-    const figures = [
-      result.resonances.filter((resonance) => resonance.nucleus !== "31P" && resonance.nucleus !== "19F"),
-      result.resonances.filter((resonance) => resonance.nucleus === "31P"),
-      result.resonances.filter((resonance) => resonance.nucleus === "19F")
-    ].filter((resonances) => resonances.length > 0);
+    if (result.resonances.some(isTypicalEstimated)) {
+      sections.push({ kind: "text", title: "Typical-value data", body: TYPICAL_SHIFTS_DATA_CREDIT });
+    }
+    const figures = distinctNuclei(result).map((nucleus) =>
+      result.resonances.filter((resonance) => resonance.nucleus === nucleus)
+    );
     if (figures.length > 1) {
       for (const resonances of figures) {
         const part = { ...result, resonances };
@@ -167,8 +180,12 @@ export function composePredictionReport(
       sections.push(linkedFigureSection(result, methods));
     }
     sections.push(resonanceTable(result));
-    if (methods.hasRules) {
-      sections.push({ kind: "text", title: "Rule-estimate legend", body: ruleEstimateLegend(methods) });
+    if (methods.hasRules || methods.hasTypical) {
+      sections.push({
+        kind: "text",
+        title: !methods.hasTypical ? "Rule-estimate legend" : methods.hasRules ? "Estimate legend" : "Typical-estimate legend",
+        body: estimateLegend(methods, hasDirectHydrogenEstimate(result))
+      });
     }
   }
   sections.push(...noticeSections(result));
@@ -192,20 +209,35 @@ export function composePredictionReport(
   };
 }
 
-/** The est. legend, worded for what the result actually holds: plain rule estimates (no database match),
- *  split CH₂ halves (around a predicted mean, which may well have one), or both. */
-function ruleEstimateLegend(methods: ResultMethodSummary): string {
+/** The legend of the estimates the result actually holds: typical values (a range before anything else),
+ *  plain rule estimates (no database match, no range), and split CH₂ halves (around a predicted mean,
+ *  which may well have a match). */
+function estimateLegend(methods: ResultMethodSummary, directHydrogen: boolean): string {
   const meanings = [
-    ...(methods.hasUnsplitRules ? ["≈ / est. = rule-estimated shift with no database match."] : []),
+    ...(methods.hasTypical
+      ? ["est. value (low to high) = typical-value estimate where no model, lookup or rule gave a value; its row gives the range and basis. It is not a match."]
+      : []),
+    ...(methods.hasUnsplitRules
+      ? [`${methods.hasTypical ? "value est., without a range," : "≈ / est."} = rule-estimated shift with no database match.`]
+      : []),
     ...(methods.hasSplit
       ? [
-          `≈ / est. on a ${SPLIT_HALF_METHOD_LABELS.gnn} or ${SPLIT_HALF_METHOD_LABELS.hose} row = one half of a diastereotopic CH₂ pair, ` +
+          `${methods.hasTypical ? "value est., without a range," : "≈ / est."} on a ${SPLIT_HALF_METHOD_LABELS.gnn} or ${SPLIT_HALF_METHOD_LABELS.hose} row = one half of a diastereotopic CH₂ pair, ` +
             "placed at the predicted mean ± half a rule-of-thumb gap. The mean is the GNN prediction or HOSE lookup named (its tier, " +
             "reference match and comparison follow \"mean\" in the Confidence column); the split is a rule estimate."
         ]
-      : [])
+      : []),
+    ...(methods.hasTypical ? ["The table marks every estimated shift with ≈."] : [])
   ];
-  return `${meanings.join(" ")} Spectrum labels include est.; linked peaks are muted/italic and exported SVG sticks are dashed. Atom indices are zero-based; ¹H indices identify host atoms.`;
+  const atomIndices = directHydrogen
+    ? "¹H indices identify host atoms, but an estimate for a hydride, a hydrogen drawn without bonds, a hydrogen shared between atoms or H₂ identifies the hydrogen atom itself."
+    : "¹H indices identify host atoms.";
+  return `${meanings.join(" ")} Spectrum labels include est.; linked peaks are muted/italic and exported SVG sticks are dashed. Atom indices are zero-based; ${atomIndices}`;
+}
+
+function hasDirectHydrogenEstimate(result: NmrPredictionResult): boolean {
+  return result.resonances.some((resonance) => resonance.nucleus === "1H" && isTypicalEstimated(resonance) &&
+    resonance.atomRefs.some((ref) => result.depiction?.atoms.find((atom) => atom.index === ref.sourceAtomIndex)?.element === "H"));
 }
 
 /**
@@ -245,6 +277,12 @@ function predictedMeans(resonances: readonly NmrResonance[]): NmrResonance[] {
   });
 }
 
+/** The Method cell. A rule estimate shown as the fallback has `method: "HOSE lookup"`, but it is no lookup value. */
+function methodCell(resonance: NmrResonance): string {
+  if (resonance.diastereotopicSplit) return splitHalfMethod(predictedMean(resonance));
+  return isRuleEstimated(resonance) ? RULE_ESTIMATE_METHOD_LABEL : resonance.method ?? "—";
+}
+
 /** The Method cell of a split half: a rule estimate, named by what predicted its mean. */
 function splitHalfMethod(mean: NmrResonance): string {
   if (isRuleEstimated(mean)) return SPLIT_HALF_METHOD_LABELS.rule;
@@ -272,6 +310,7 @@ interface ResultMethodSummary {
   hasHose: boolean;
   /** Any rule estimate shown, split halves included. */
   hasRules: boolean;
+  hasTypical: boolean;
   /** A rule estimate that is not a split half (no database match behind it). */
   hasUnsplitRules: boolean;
   /** One or more diastereotopic CH₂ split halves. */
@@ -294,6 +333,7 @@ function resultMethodSummary(result: NmrPredictionResult): ResultMethodSummary {
     hasGnn: means.some(isGnnPrediction),
     hasHose: means.some((resonance) => resonance.evidence?.method === "hose-fragment"),
     hasRules: result.resonances.some(isRuleEstimated),
+    hasTypical: result.resonances.some(isTypicalEstimated),
     hasUnsplitRules: result.resonances.some((resonance) => isRuleEstimated(resonance) && !resonance.diastereotopicSplit),
     hasSplit: result.resonances.some((resonance) => resonance.diastereotopicSplit !== undefined),
     hasRuleMeans: result.resonances.some((resonance) => resonance.diastereotopicSplit !== undefined && isRuleEstimated(predictedMean(resonance))),
@@ -302,19 +342,32 @@ function resultMethodSummary(result: NmrPredictionResult): ResultMethodSummary {
 }
 
 function resultDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary): string {
+  let note: string;
   if (involvesFluorine(result)) {
     // ¹⁹F has its own model, data and scope; the other nuclei keep their own note.
     const fluorine = result.resonances.filter((resonance) => resonance.nucleus === "19F");
     const rest = { ...result, resonances: result.resonances.filter((resonance) => resonance.nucleus !== "19F") };
-    const fluorineNote = fluorine.length > 0 ? F19_NOTE : F19_NO_RESULT_NOTE;
-    if (rest.resonances.length === 0) return fluorineNote;
-    return `${nonFluorineDisclaimer(rest, resultMethodSummary(rest))} ${fluorineNote}`;
+    const fluorineNote = fluorine.some(isTypicalEstimated) ? F19_TYPICAL_NOTE : fluorine.length > 0 ? F19_NOTE : F19_NO_RESULT_NOTE;
+    note = rest.resonances.length === 0 ? fluorineNote
+      : `${nonFluorineDisclaimer(rest, resultMethodSummary(rest), !fluorine.every(isGnnPrediction))} ${fluorineNote}`;
+  } else {
+    note = nonFluorineDisclaimer(result, methods, false);
   }
-  return nonFluorineDisclaimer(result, methods);
+  return methods.hasTypical ? `${note} ${TYPICAL_ESTIMATE_NOTE} ${typicalConfidenceNote(result)}` : note;
 }
 
-function nonFluorineDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary): string {
-  const note = hoseDisclaimer(result, methods);
+/** The confidence of the typical-value estimates shown: low on a metal, else none. */
+function typicalConfidenceNote(result: NmrPredictionResult): string {
+  const onMetal = result.resonances.filter(isTypicalEstimated).map((resonance) => resonance.flags.includes(METAL_BOUND_ESTIMATE_FLAG));
+  if (!onMetal.includes(true)) return "They have no confidence tier.";
+  return onMetal.includes(false)
+    ? "Directly metal-bound estimates have low confidence; other typical estimates have no confidence tier."
+    : "They are directly metal-bound and have low confidence.";
+}
+
+/** `otherShifts`: the report also shows ¹⁹F shifts of another method, so "every shift" names its nuclei. */
+function nonFluorineDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary, otherShifts: boolean): string {
+  const note = hoseDisclaimer(result, methods, otherShifts ? `${joinElementList(distinctNuclei(result).map(nucleusLabel))} ` : "");
   const splitNote = methods.hasRuleMeans ? `${SPLIT_NOTE} ${RULE_MEAN_SPLIT_NOTE}` : SPLIT_NOTE;
   const withSplit = methods.hasSplit ? `${note} ${splitNote}` : note;
   return methods.hasGnn ? `${GNN_NOTE} ${withSplit}` : withSplit;
@@ -333,18 +386,26 @@ function involvesFluorine(result: NmrPredictionResult): boolean {
   );
 }
 
-function hoseDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary): string {
+function hoseDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummary, nuclei: string): string {
   // Split halves are described by SPLIT_NOTE; here only their predicted means count (as GNN, HOSE or,
   // for a mean that is itself a rule estimate, as a rule-estimated shift).
   const ruleShifts = methods.hasUnsplitRules || methods.hasRuleMeans;
-  if (methods.hasGnn && !methods.hasHose && !ruleShifts &&
+  if (methods.hasGnn && !methods.hasHose && !ruleShifts && !methods.hasTypical &&
       result.resonances.every((resonance) => resonance.nucleus !== "31P")) {
     return methods.hasSplit
-      ? "Every predicted shift (the mean of each split CH₂ pair included) is a GNN prediction."
-      : "Every shown shift is a GNN prediction.";
+      ? `Every predicted ${nuclei}shift (the mean of each split CH₂ pair included) is a GNN prediction.`
+      : `Every shown ${nuclei}shift is a GNN prediction.`;
   }
-  if (result.resonances.some((resonance) => resonance.nucleus === "31P")) {
-    const note = "³¹P shifts use HOSE reference statistics. Confidence reflects the matched sphere and reference population.";
+  if (methods.hasGnn && methods.hasTypical && !methods.hasHose && !ruleShifts) {
+    return "GNN predictions and typical-value estimates are shown; the typical-value estimates have no model or HOSE lookup value of their own.";
+  }
+  const phosphorusHose = predictedMeans(result.resonances).some(
+    (resonance) => resonance.nucleus === "31P" && resonance.evidence?.method === "hose-fragment"
+  );
+  if (phosphorusHose) {
+    const note = methods.hasTypical
+      ? "³¹P HOSE lookup shifts use reference statistics. Their confidence reflects the matched sphere and reference population."
+      : "³¹P shifts use HOSE reference statistics. Confidence reflects the matched sphere and reference population.";
     if (result.resonances.every((resonance) => resonance.nucleus === "31P")) return note;
     return `${ruleShifts ? MIXED_METHOD_NOTE : EXPERIMENTAL_NOTE} ${note}`;
   }
@@ -355,6 +416,9 @@ function hoseDisclaimer(result: NmrPredictionResult, methods: ResultMethodSummar
   }
   if (methods.empty) return NO_RESULT_NOTE;
   if (methods.fixture) return SYNTHETIC_DISCLAIMER;
+  if (methods.hasTypical && !methods.hasGnn && !methods.hasHose && !ruleShifts) {
+    return `Only typical-value estimates are shown${nuclei && ` for ${nuclei.trim()}`}; no model, HOSE lookup, or bounded rule value contributed${nuclei && " there"}.`;
+  }
   if (methods.hasHose && ruleShifts) return MIXED_METHOD_NOTE;
   // A GNN shift's HOSE reference is evidence behind its tier, so a HOSE match did contribute.
   if (ruleShifts && gnnHoseReference(result)) return RULE_WITH_GNN_REFERENCE_NOTE;
@@ -371,10 +435,12 @@ function gnnHoseReference(result: NmrPredictionResult): boolean {
 function resultMethodLabel(result: NmrPredictionResult, methods: ResultMethodSummary): string {
   if (methods.empty) return "no applicable prediction";
   if (methods.hasGnn) {
-    return ["GNN prediction", ...(methods.hasHose ? ["HOSE lookup"] : []), ...(methods.hasRules ? ["rule-estimated"] : [])].join(" + ");
+    return ["GNN prediction", ...(methods.hasHose ? ["HOSE lookup"] : []), ...(methods.hasRules ? ["rule-estimated"] : []), ...(methods.hasTypical ? ["typical-estimated"] : [])].join(" + ");
   }
-  if (methods.hasHose && methods.hasRules) return "HOSE lookup + rule-estimated";
-  if (methods.hasRules) return "rule-estimated";
+  if (methods.hasHose && (methods.hasRules || methods.hasTypical)) {
+    return ["HOSE lookup", ...(methods.hasRules ? ["rule-estimated"] : []), ...(methods.hasTypical ? ["typical-estimated"] : [])].join(" + ");
+  }
+  if (methods.hasRules || methods.hasTypical) return [methods.hasRules ? "rule-estimated" : "", methods.hasTypical ? "typical-estimated" : ""].filter(Boolean).join(" + ");
   if (methods.hasHose) return "HOSE lookup";
   return backendMethodName(result.backend.method);
 }
@@ -398,23 +464,31 @@ function backendMethodName(method: string): string {
   }
 }
 
+function typicalValue(nucleus: NmrNucleus, value: number): string {
+  return value.toFixed(nucleus === "1H" ? 1 : 0);
+}
+
 function linkedFigureSection(result: NmrPredictionResult, methods: ResultMethodSummary): PluginLinkedFigureSection {
   const nucleus = result.resonances[0]?.nucleus ?? "13C";
   // With GNN predictions in the spectrum, the comparison is GNN versus HOSE lookup; the increment
   // comparison of HOSE-only spectra is not mixed into it.
   const gnnComparison = methods.hasGnn;
-  const peaks: PluginLinkedFigurePeak[] = result.resonances.flatMap((resonance) => {
+  const groups = groupTypicalEstimates(result.resonances);
+  const peaks: PluginLinkedFigurePeak[] = groups.flatMap(({ resonance, mergedResonanceCount }) => {
     const peak: PluginLinkedFigurePeak = {
       id: resonance.id,
       ppm: resonance.deltaPpm,
       intensity: resonance.equivalentNuclei ?? 1,
-      label: `${resonance.deltaPpm.toFixed(2)}${isRuleEstimated(resonance) ? ` ${RULE_ESTIMATE_MARKER}` : ""}`,
+      label: isTypicalEstimated(resonance)
+        ? typicalEstimateLabel(resonance, mergedResonanceCount)
+        : `${resonance.deltaPpm.toFixed(2)}${isRuleEstimated(resonance) ? ` ${RULE_ESTIMATE_MARKER}` : ""}`,
       atomIndices: resonance.atomRefs.map((ref) => ref.sourceAtomIndex)
     };
     const tier = confidenceTier(resonance);
     // The host uses this flag to disclose rule estimates in spectrum exports.
-    if (isRuleEstimated(resonance)) {
+    if (isEstimated(resonance)) {
       peak.estimated = true;
+      if (resonance.flags.includes(METAL_BOUND_ESTIMATE_FLAG)) peak.confidence = "low";
     } else if (tier === "high" || tier === "medium" || tier === "low") {
       peak.confidence = tier;
     }
@@ -455,8 +529,12 @@ function linkedFigureSection(result: NmrPredictionResult, methods: ResultMethodS
 
   const section: PluginLinkedFigureSection = {
     kind: "linkedFigure",
-    title: `Predicted ${nucleusLabel(nucleus)} NMR${nucleus === "19F" ? " (CF3 only)" : ""}`,
-    caption: figureCaption(methods, nucleus) + (methods.hasSplit && nucleus === "1H" ? splitCaption(result, gnnComparison) : "") +
+    title: `Predicted ${nucleusLabel(nucleus)} NMR${nucleus === "19F" && !result.resonances.some(isTypicalEstimated) ? " (CF3 only)" : ""}`,
+    caption: figureCaption(methods, nucleus) +
+      (methods.hasTypical ? TYPICAL_CAPTION_SENTENCE : "") +
+      (methods.hasTypical && methods.hasUnsplitRules ? RULE_BESIDE_TYPICAL_CAPTION_SENTENCE : "") +
+      (groups.some((group) => group.mergedResonanceCount > 1) ? MERGED_CAPTION_SENTENCE : "") +
+      (methods.hasSplit && nucleus === "1H" ? splitCaption(result, methods, gnnComparison) : "") +
       (result.resonances.some(hasDeuteriumCoupling)
       ? HD_ESTIMATE_CAPTION_SENTENCE
       : ""),
@@ -531,37 +609,44 @@ export function depictionAtomLabel(atom: NmrStructureAtom): string | undefined {
   return label;
 }
 
-const SPLIT_CAPTION_SENTENCE =
-  " Each diastereotopic CH₂ is drawn as two est. peaks: a rule-of-thumb split around its predicted shift, not a prediction.";
 const SPLIT_COMPARISON_CAPTION_SENTENCE =
   " A split pair's comparison value belongs to its predicted shift, so it is not drawn beside either half; the table gives it with the predicted shift, after \"mean\" in the Confidence column.";
 
 /** The split sentence of the figure caption; it also says where a split pair's comparison value went. */
-function splitCaption(result: NmrPredictionResult, gnnComparison: boolean): string {
+function splitCaption(result: NmrPredictionResult, methods: ResultMethodSummary, gnnComparison: boolean): string {
+  const peaks = methods.hasTypical ? "two peaks labeled value est., without a range" : "two est. peaks";
+  const split = ` Each diastereotopic CH₂ is drawn as ${peaks}: a rule-of-thumb split around its predicted shift, not a prediction.`;
   const compared = predictedMeans(result.resonances.filter((resonance) => resonance.diastereotopicSplit))
     .some((mean) => (gnnComparison ? mean.reference : mean.crossCheck) !== undefined);
-  return compared ? SPLIT_CAPTION_SENTENCE + SPLIT_COMPARISON_CAPTION_SENTENCE : SPLIT_CAPTION_SENTENCE;
+  return compared ? split + SPLIT_COMPARISON_CAPTION_SENTENCE : split;
 }
 
 function figureCaption(methods: ResultMethodSummary, nucleus: NmrNucleus): string {
   const interaction =
     (nucleus === "31P"
-      ? "Peaks identify the matched phosphorus atoms. "
+      ? methods.hasTypical && !methods.hasHose
+        ? "Peaks identify phosphorus atoms with typical-value estimates. "
+        : methods.hasTypical
+        ? "Peaks identify the matched and typically estimated phosphorus atoms. "
+        : "Peaks identify the matched phosphorus atoms. "
       : nucleus === "19F"
-      ? "¹⁹F is CF3 only in this version; the peak identifies the CF3 fluorine atoms, and couplings are not shown. "
+      ? methods.hasTypical
+        ? "The ¹⁹F model and HOSE lookup cover only molecules with one CF3 environment. Couplings are not shown. "
+        : "¹⁹F is CF3 only in this version; the peak identifies the CF3 fluorine atoms, and couplings are not shown. "
       : HH_ESTIMATE_CAPTION_SENTENCE) +
     "Peak height represents predicted equivalent nuclei, not experimental integration. " +
     "Scroll to zoom, drag to pan; hover a peak to highlight its atoms.";
   if (methods.fixture) return `Synthetic fixture spectrum. ${interaction}`;
   if (methods.hasGnn) {
-    return `GNN-predicted spectrum${methods.hasHose || methods.hasUnsplitRules ? "; HOSE lookup values where the GNN declined" : ""}. ` +
+    const fallback = [...(methods.hasHose ? ["HOSE lookup values"] : []), ...(methods.hasUnsplitRules ? ["rule estimates"] : [])];
+    return `GNN-predicted spectrum${fallback.length > 0 ? `; ${fallback.join(" or ")} where the GNN declined` : ""}. ` +
       `Peak shading follows the GNN tier; "Show both" adds the HOSE lookup value where one exists. ${interaction}`;
   }
   if (methods.hasHose && methods.hasRules) {
-    return `Mixed HOSE and rule-estimated spectrum; muted italic peaks labelled est. mark rule estimates. ${interaction}`;
+    return `Mixed HOSE and rule-estimated spectrum${methods.hasTypical ? "" : "; muted italic peaks labelled est. mark rule estimates"}. ${interaction}`;
   }
   if (methods.hasRules) {
-    return `Rule-estimated spectrum; muted italic peaks labelled est. mark coarse table estimates. ${interaction}`;
+    return `Rule-estimated spectrum${methods.hasTypical ? "" : "; muted italic peaks labelled est. mark coarse table estimates"}. ${interaction}`;
   }
   return interaction;
 }
@@ -587,22 +672,29 @@ function resonanceTable(result: NmrPredictionResult): PluginPanelSection {
   // column; older session data and the fixture have none, so their layout is unchanged.
   // A split half always shows its method (a rule estimate named by its mean), so any split shows the
   // column, even when the predictor (e.g. the bare HOSE lookup) labels no resonance.
-  const labeled = result.resonances.some((resonance) => resonance.diastereotopicSplit !== undefined || resonance.method !== undefined);
-  const rows = [...result.resonances]
-    .sort((a, b) => b.deltaPpm - a.deltaPpm)
-    .map((resonance) => {
-      const estimated = isRuleEstimated(resonance);
+  const labeled = result.resonances.some((resonance) =>
+    resonance.diastereotopicSplit !== undefined || (resonance.method !== undefined && !isTypicalEstimated(resonance))
+  );
+  const rows = groupTypicalEstimates(result.resonances)
+    .sort((a, b) => b.resonance.deltaPpm - a.resonance.deltaPpm)
+    .map(({ resonance }) => {
+      const estimated = isEstimated(resonance);
+      const typical = isTypicalEstimated(resonance);
       return [
         nucleusLabel(resonance.nucleus),
-        `${estimated ? "≈" : ""}${resonance.deltaPpm.toFixed(2)}`,
-        ...(labeled ? [resonance.diastereotopicSplit ? splitHalfMethod(predictedMean(resonance)) : resonance.method ?? "—"] : []),
+        typical
+          ? `≈${typicalValue(resonance.nucleus, resonance.deltaPpm)}`
+          : `${estimated ? "≈" : ""}${resonance.deltaPpm.toFixed(2)}`,
+        ...(labeled ? [methodCell(resonance)] : []),
         String(resonance.equivalentNuclei ?? 1),
         resonance.multiplet?.label ?? "—",
         formatCouplings(resonance),
         formatUncertainty(resonance),
-        confidenceCell(resonance),
+        typical ? typicalConfidenceCell(resonance) : confidenceCell(resonance),
         resonance.atomRefs.map((ref) => ref.sourceAtomIndex).join(", "),
-        estimated
+        typical
+          ? typicalEstimateDetail(resonance)
+          : estimated
           ? `rule-estimated (${resonance.evidence?.estimator?.method ?? "unknown rule"})`
           : resonance.evidence?.environmentCode ?? resonance.reference?.environmentCode ?? "—"
       ];
@@ -625,6 +717,17 @@ function resonanceTable(result: NmrPredictionResult): PluginPanelSection {
     ],
     rows
   };
+}
+
+function typicalConfidenceCell(resonance: NmrResonance): string {
+  const low = resonance.flags.includes(METAL_BOUND_ESTIMATE_FLAG) ? " · low" : "";
+  if (!resonance.range) return `${RULE_ESTIMATE_MARKER}${low}`;
+  return `${RULE_ESTIMATE_MARKER}${low} · range ${typicalValue(resonance.nucleus, resonance.range.lowPpm)} to ${typicalValue(resonance.nucleus, resonance.range.highPpm)} ppm`;
+}
+
+function typicalEstimateDetail(resonance: NmrResonance): string {
+  const basis = resonance.basis ?? "Typical-value estimate.";
+  return resonance.estimateSource ? `${basis} Source: ${resonance.estimateSource}.` : basis;
 }
 
 /** First-order coupling constants (estimated, topology-based) for a resonance; "—" when none. */
@@ -658,7 +761,7 @@ function confidenceTier(resonance: NmrResonance): ConfidenceTier {
   if (isGnnPrediction(resonance)) {
     return resonance.tier ?? "unknown";
   }
-  if (isRuleEstimated(resonance)) {
+  if (isEstimated(resonance)) {
     return "estimated";
   }
   const sphere = evidence?.matchedSphere;
@@ -666,14 +769,18 @@ function confidenceTier(resonance: NmrResonance): ConfidenceTier {
   if (sphere === undefined || n === undefined) {
     return "unknown";
   }
-  if (sphere <= 1 || n < CONFIDENCE_MIN_POPULATION) {
-    return "low";
-  }
-  if (sphere >= CONFIDENCE_HIGH_SPHERE && n >= CONFIDENCE_HIGH_POPULATION) {
-    return "high";
-  }
-  return "medium";
+  const matchTier: ConfidenceTier =
+    sphere <= 1 || n < CONFIDENCE_MIN_POPULATION ? "low"
+    : sphere >= CONFIDENCE_HIGH_SPHERE && n >= CONFIDENCE_HIGH_POPULATION ? "high"
+    : "medium";
+  // A HOSE value carries a tier of its own only where it can be lower than the match tier (next to a
+  // metal) or equal to it (¹⁹F); the lower of the two is shown, so a tier is never raised.
+  return resonance.tier !== undefined && TIER_ORDER.indexOf(resonance.tier) < TIER_ORDER.indexOf(matchTier)
+    ? resonance.tier
+    : matchTier;
 }
+
+const TIER_ORDER: readonly ConfidenceTier[] = ["low", "medium", "high"];
 
 /**
  * Per-peak confidence label carrying its own basis (sphere depth + n) so the number is self-explaining:
@@ -689,7 +796,22 @@ function confidenceLabel(resonance: NmrResonance): string {
     return "—";
   }
   const { matchedSphere, sampleCount } = resonance.evidence ?? {};
-  return `${tier} · s${matchedSphere}, n=${sampleCount}`;
+  return `${tier}${nearMetal(resonance)} · s${matchedSphere}, n=${sampleCount}`;
+}
+
+/** The basis of a tier the step next to a metal lowered (application/metalProximity.ts). */
+function nearMetal(resonance: NmrResonance): string {
+  return resonance.flags.includes(NEAR_METAL_FLAG) ? " · near a metal" : "";
+}
+
+/** The tier rules next to a metal, added to the model's tier text only for a structure with a metal. */
+function metalTierText(result: NmrPredictionResult): string {
+  const hasMetal = result.warnings.some(
+    (warning) => warning.code === NmrWarningCodes.UnsupportedElement && Array.isArray(warning.details?.metals)
+  );
+  return hasMetal
+    ? " Near a metal, a separate step then lowers these tiers: within 3 bonds of the metal a signal is low, at 4 or 5 bonds at most medium, and an unsaturated ring drawn beside the metal but not bonded to it is low. The shift itself stays as predicted and is not corrected for the metal. Its confidence then says \"near a metal\"."
+    : "";
 }
 
 /** Confidence label plus every paired increment value. The table always shows both numbers
@@ -706,7 +828,7 @@ function confidenceCell(resonance: NmrResonance): string {
     const lookup = reference
       ? ` · HOSE ${reference.deltaPpm.toFixed(2)} (s${reference.matchedSphere}, n=${reference.sampleCount})`
       : " · no HOSE match";
-    return `${tier}${resonance.disagreesWithReference ? " · model and reference lookup disagree" : ""}${lookup}`;
+    return `${tier}${nearMetal(resonance)}${resonance.disagreesWithReference ? " · model and reference lookup disagree" : ""}${lookup}`;
   }
   const base = confidenceLabel(resonance);
   const declined = resonance.modelDeclines?.length ? ` · GNN declined (${resonance.modelDeclines.join(", ")})` : "";
@@ -716,12 +838,16 @@ function confidenceCell(resonance: NmrResonance): string {
   return `${base}${declined}`;
 }
 
+/** What the tier texts say of a declined atom without a lookup value. */
+const NO_HOSE_VALUE_SENTENCE =
+  "with no HOSE value, a marked estimate is shown for any nuclei that no other signal covers.";
+
 /** The GNN models behind the result: the ¹H/¹³C model and, separately, the ¹⁹F model. */
 function modelSections(result: NmrPredictionResult): PluginPanelSection[] {
   const { model, fluorineModel } = result.backend;
   return [model, fluorineModel].flatMap((entry) => {
     if (!entry) return [];
-    return entry.id === F19_MODEL_RELEASE.id ? fluorineModelSections(entry, result) : gnnModelSections(entry);
+    return entry.id === F19_MODEL_RELEASE.id ? fluorineModelSections(entry, result) : gnnModelSections(entry, result);
   });
 }
 
@@ -758,15 +884,17 @@ function fluorineModelSections(model: NmrPredictionModel, result: NmrPredictionR
         `high: a HOSE match at sphere 3 or deeper agrees with the GNN within the agreement band (¹⁹F ${F19_AGREEMENT_BAND_PPM} ppm). ` +
         "medium: a sphere 1–2 HOSE match agrees within the band, or there is no HOSE match and the atoms and their neighbors are well represented in the training data. " +
         "low: the GNN and the HOSE lookup disagree beyond the band (both values are shown, never averaged), or the atoms are in the training domain only by the minimum counts. " +
-        "Where the GNN declines (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead with its own tier; with no HOSE value, no shift is shown. " +
-        "These figures and tiers apply to CF3 groups only."
+        "Where the GNN declines (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead with its own tier; " +
+        `${NO_HOSE_VALUE_SENTENCE} ` +
+        "These figures and tiers apply to CF3 groups only." +
+        metalTierText(result)
     }
   ];
 }
 
 /** The ¹H/¹³C GNN model: identity, training data and its license, the tier rules, and the measured
  *  test-set error, always next to the partition it was measured on (ABSTENTION.md section 5). */
-function gnnModelSections(model: NmrPredictionModel): PluginPanelSection[] {
+function gnnModelSections(model: NmrPredictionModel, result: NmrPredictionResult): PluginPanelSection[] {
   const rows = [
     { label: "Model", value: `${model.id} ${model.version} (graph neural network, ONNX)` },
     { label: "Training data", value: model.trainingData },
@@ -793,7 +921,9 @@ function gnnModelSections(model: NmrPredictionModel): PluginPanelSection[] {
         `high: a HOSE match at sphere 3 or deeper agrees with the GNN within the agreement band (${bands}). ` +
         "medium: a sphere 1–2 HOSE match agrees within the band, or there is no HOSE match and the atom and its neighbors are well represented in the training data. " +
         "low: the GNN and the HOSE lookup disagree beyond the band (both values are shown, never averaged), or the atom is in the training domain only by the minimum counts. " +
-        "Where the GNN declines an atom (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead; with no HOSE value, no shift is shown."
+        "Where the GNN declines an atom (rare element, charge or radical state, isotope label, size, or an unsupported structure), the HOSE lookup value is shown instead; " +
+        NO_HOSE_VALUE_SENTENCE +
+        metalTierText(result)
     }
   ];
 }

@@ -87,13 +87,21 @@ describe("deuterated host molfile environments", () => {
     assertFirstOrderDisclosure(result);
   });
 
-  it("CD3OH has no ¹H resonances and warns about unmatched OH", async () => {
+  it("CD3OH has no ¹H estimate at CD3 but keeps the real OH estimate and its diagnostic", async () => {
     const result = await predict(methanolCD3);
     const plain = await predict(hostMolfile(["C", "O"], [[1, 2, 1]]));
-    expect(protons(result)).toHaveLength(0);
-    const unmatchedOH = plain.warnings.find((warning) => warning.code === NmrWarningCodes.PartialPrediction);
+    expect(protons(result)).toHaveLength(1);
+    expect(protons(result)[0]).toMatchObject({
+      source: "typical-estimate", estimateKind: "on-O/other", equivalentNuclei: 1
+    });
+    expect(protons(result)[0].range).toBeDefined();
+    expect(protons(result)[0].basis).toBeTruthy();
+    expect(protons(result)[0].atomRefs.map((ref) => ref.sourceAtomIndex)).toEqual([1]);
+    const unmatchedOH = plain.warnings.find((warning) =>
+      warning.code === NmrWarningCodes.NoFragmentMatch && warning.atomIndices?.includes(1));
     expect(unmatchedOH).toBeDefined();
-    expect(result.warnings.find((warning) => warning.code === unmatchedOH!.code)).toEqual(unmatchedOH);
+    expect(result.warnings.find((warning) =>
+      warning.code === NmrWarningCodes.NoFragmentMatch && warning.atomIndices?.includes(1))).toEqual(unmatchedOH);
     expect(result.warnings.map((w) => w.code)).not.toContain(NmrWarningCodes.DeuteriumCouplingNotShown);
     assertFirstOrderDisclosure(result);
   });
@@ -149,16 +157,24 @@ describe("deuterated host molfile environments", () => {
       .toBe("b3cb0f3c3c4872044feb1e0975de34ca6fce2e7482c97b37ab431bc6297055fd");
   });
 
-  it("CH3NHD retains the methyl shift and declines NH as for plain methylamine", async () => {
+  it("CH3NHD retains the methyl shift byte for byte and estimates its one remaining NH", async () => {
     const result = await predict(methylamineNHD);
+    const before = await new OclHosePredictor({ now: () => "t", typicalEstimates: false }).predict({
+      structure: { format: "molfile-v2000", value: methylamineNHD },
+      nuclei: ["1H", "13C"], options, sourceFingerprint: "regression"
+    });
     const plain = await predict(hostMolfile(["C", "N"], [[1, 2, 1]]));
     expect(protons(result).map((r) => r.deltaPpm)).toEqual(protons(plain).map((r) => r.deltaPpm));
-    expect(protons(result).map((r) => r.equivalentNuclei)).toEqual([3]);
+    expect(protons(result)[0]).toEqual(protons(before)[0]);
+    expect(protons(result).map((r) => r.equivalentNuclei)).toEqual([3, 1]);
+    expect(protons(result)[1]).toMatchObject({ source: "typical-estimate", estimateKind: "on-N/other" });
+    expect(protons(result)[1].range).toEqual(protons(plain)[1].range);
+    expect(protons(result)[1].basis).toBe(protons(plain)[1].basis);
     const molecule = OCL.Molecule.fromMolfile(methylamineNHD);
     molecule.ensureHelperArrays(OCL.Molecule.cHelperRings);
     expect(protonCount(molecule, 1)).toBe(1);
-    expect(result.warnings.find((w) => w.code === NmrWarningCodes.PartialPrediction))
-      .toEqual(plain.warnings.find((w) => w.code === NmrWarningCodes.PartialPrediction));
+    expect(result.warnings.find((w) => w.code === NmrWarningCodes.NoFragmentMatch && w.atomIndices?.includes(1)))
+      .toEqual(plain.warnings.find((w) => w.code === NmrWarningCodes.NoFragmentMatch && w.atomIndices?.includes(1)));
     expect(protons(result).find((r) => r.atomRefs[0].sourceAtomIndex === 0)?.multiplet)
       .toMatchObject({ label: "d", couplings: [{ partnerCount: 1 }] });
     expect(result.warnings.find((w) => w.code === NmrWarningCodes.DeuteriumCouplingNotShown)?.atomIndices)
@@ -247,22 +263,49 @@ describe("deuterated host molfile environments", () => {
 
   it("falls back to the same C–H and carbon estimates when the database has no match for CH3CH2OD", async () => {
     const plain = await predict(ethanol, fallback);
+    const before = await predict(ethanolOD, new OclHosePredictor({
+      database: { provenance: predictor.provenance, entries: {} }, typicalEstimates: false
+    }));
     const result = await predict(ethanolOD, fallback);
+    expect(result.resonances).toEqual(before.resonances);
     expect(protons(result)).toHaveLength(2);
-    expect(protons(result).map((r) => r.deltaPpm).sort()).toEqual(protons(plain).map((r) => r.deltaPpm).sort());
+    expect(protons(result).map((r) => r.deltaPpm).sort())
+      .toEqual(protons(plain).filter((r) => r.atomRefs[0].sourceAtomIndex !== 2).map((r) => r.deltaPpm).sort());
     expect(result.resonances.every((r) => r.source === "rule-estimate")).toBe(true);
-    expect(result.resonances.filter((r) => r.nucleus === "13C").map((r) => r.deltaPpm).sort())
-      .toEqual(plain.resonances.filter((r) => r.nucleus === "13C").map((r) => r.deltaPpm).sort());
+    expect(result.resonances.filter((r) => r.nucleus === "13C"))
+      .toEqual(plain.resonances.filter((r) => r.nucleus === "13C"));
     assertFirstOrderDisclosure(result);
   });
 
-  it.each(["[13CH3]CO[2H]", "C[15NH][2H]", "CCO[3H]"])(
-    "retains rule refusal for other isotopes: %s", async (smiles) => {
+  it.each([
+    ["[13CH3]CO[2H]", 4],
+    ["C[15NH][2H]", 3],
+    ["CCO[3H]", 4]
+  ] as const)(
+    "retains rule-refusal diagnostics for other isotopes and estimates only real nuclei: %s", async (smiles, count) => {
       const result = await predict(OCL.Molecule.fromSmiles(smiles).toMolfile(), fallback);
-      expect(result.resonances).toEqual([]);
+      expect(result.resonances).toHaveLength(count);
+      for (const resonance of result.resonances) {
+        expect(resonance.source).toBe("typical-estimate");
+        expect(resonance.range).toBeDefined();
+        expect(resonance.basis).toBeTruthy();
+        expect((resonance.equivalentNuclei ?? 0) > 0).toBe(true);
+      }
+      if (smiles === "CCO[3H]") {
+        expect(protons(result).some((r) => r.atomRefs.some((ref) => ref.sourceAtomIndex === 2))).toBe(false);
+        const tritiumDiagnostic = result.warnings.find((w) =>
+          w.code === NmrWarningCodes.NoFragmentMatch && w.atomIndices?.includes(2));
+        expect(tritiumDiagnostic).toBeDefined();
+        expect(tritiumDiagnostic?.message).not.toContain("typical-value estimate is shown");
+      }
       expect(result.warnings.map((w) => w.code)).toContain(NmrWarningCodes.IsotopeNotSupported);
       expect(result.warnings.some((w) => w.details?.estimateInapplicableReason === "isotopically-labeled-structure"))
         .toBe(true);
+      for (const warning of result.warnings.filter((w) =>
+        w.code === NmrWarningCodes.NoFragmentMatch && !(smiles === "CCO[3H]" && w.atomIndices?.includes(2)))) {
+        expect(warning.message).toContain("typical-value estimate is shown");
+        expect(warning.message).not.toMatch(/omitted|no shift is shown/i);
+      }
     }
   );
 });

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { PluginPanelReportSchema, type PluginCommandContext, type PluginPanelReport, type PluginSelectedMolecule } from "@chemdraft/plugin-api";
 
+import { f19TypeNotPredictedMessage } from "../application/coverageNotices";
 import { determineAnalysisStatus } from "../application/determineAnalysisStatus";
 import { normalizeStructure } from "../application/normalizeStructure";
 import type { NmrNucleus, NmrPredictionRequest, NmrPredictionResult, NmrPredictor, NmrResonance } from "../domain/contracts";
@@ -11,7 +12,7 @@ import { NmrWarningCodes } from "../domain/warnings";
 import { F19_ASSETS, type F19Assets } from "../providers/gnn/f19/assets";
 import { fluorineFragment, fluorineScope } from "../providers/gnn/f19/fluorineScope";
 import { f19HoseTier, lookupF19Hose, type F19HoseTable } from "../providers/gnn/f19/hoseTable";
-import { F19_MULTIPLE_ENVIRONMENTS_MESSAGE, f19TypeNotPredictedMessage } from "../providers/gnn/f19/predictFluorine";
+import { F19_MULTIPLE_ENVIRONMENTS_MESSAGE } from "../providers/gnn/f19/predictFluorine";
 import { GnnShiftPredictor } from "../providers/gnn/GnnShiftPredictor";
 import {
   F19_AGREEMENT_BAND_PPM,
@@ -75,7 +76,8 @@ function predictor(models: GnnModelProvider, assets = counted()) {
 }
 
 const fluorineOnly = (result: NmrPredictionResult): NmrResonance[] => result.resonances.filter((r) => r.nucleus === "19F");
-const f19Warnings = (result: NmrPredictionResult) => result.warnings.filter((warning) => warning.details?.nucleus === "19F");
+const f19Warnings = (result: NmrPredictionResult) => result.warnings.filter((warning) =>
+  warning.details?.nucleus === "19F" && warning.code !== NmrWarningCodes.TypicalEstimated);
 
 describe("¹⁹F scope: CF3 only, one fluorine environment", () => {
   it("predicts a single-environment CF3 group with the GNN, its tier and the HOSE reference", async () => {
@@ -122,16 +124,19 @@ describe("¹⁹F scope: CF3 only, one fluorine environment", () => {
     ["acyl-F", "CC(=O)F", "acyl-F"],
     ["vinyl-F", "C=CF", "vinyl-F"],
     ["alkyl-F", "CCF", "alkyl-F"]
-  ])("declines %s with the exact warning and no shift, consulting neither model nor table", async (_, value, type) => {
+  ])("declines %s for model/HOSE with the exact warning and a typical estimate, consulting neither", async (_, value, type) => {
     const { provider, loads } = fakeModels();
     const assets = counted();
     const result = await predictor(provider, assets).predict(smiles(value));
-    expect(result.resonances).toEqual([]);
+    expect(result.resonances).toHaveLength(1);
+    expect(result.resonances[0]).toMatchObject({ source: "typical-estimate", nucleus: "19F" });
+    expect(result.resonances[0].range).toBeDefined();
+    expect(result.resonances[0].basis).toBeTruthy();
     const warnings = f19Warnings(result);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatchObject({
       code: NmrWarningCodes.FluorineTypeNotPredicted,
-      message: `¹⁹F prediction covers CF3 groups only in this version; ${type} is not predicted.`,
+      message: `¹⁹F prediction covers CF3 groups only in this version; a typical-value estimate is shown for ${type}.`,
       details: { nucleus: "19F", fluorineType: type }
     });
     expect(warnings[0].message).toBe(f19TypeNotPredictedMessage(type));
@@ -140,11 +145,12 @@ describe("¹⁹F scope: CF3 only, one fluorine environment", () => {
     expect(result.backend.model).toBeUndefined();
   });
 
-  it("declines a molecule with two fluorine environments with the exact warning and no shift", async () => {
+  it("declines two fluorine environments for model/HOSE and gives each a typical estimate", async () => {
     const { provider, loads } = fakeModels();
     const assets = counted();
     const result = await predictor(provider, assets).predict(smiles("FC(F)(F)c1ccc(F)cc1"));
-    expect(result.resonances).toEqual([]);
+    expect(result.resonances).toHaveLength(2);
+    expect(result.resonances.every((resonance) => resonance.source === "typical-estimate")).toBe(true);
     const warnings = f19Warnings(result);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatchObject({
@@ -157,9 +163,10 @@ describe("¹⁹F scope: CF3 only, one fluorine environment", () => {
     expect(assets.calls.count).toBe(0);
   });
 
-  it("declines two CF3 groups in different environments, even though each is CF3", async () => {
+  it("estimates two CF3 groups in different environments without consulting their model or HOSE table", async () => {
     const result = await predictor(fakeModels().provider).predict(smiles("FC(F)(F)c1ccccc1CC(F)(F)F"));
-    expect(result.resonances).toEqual([]);
+    expect(result.resonances).toHaveLength(2);
+    expect(result.resonances.every((resonance) => resonance.source === "typical-estimate")).toBe(true);
     expect(f19Warnings(result).map((warning) => warning.message)).toEqual([F19_MULTIPLE_ENVIRONMENTS_MESSAGE]);
   });
 
@@ -172,7 +179,8 @@ describe("¹⁹F scope: CF3 only, one fluorine environment", () => {
   it("declines fluorine spread over separate fragments with a specific message", async () => {
     const { provider, loads } = fakeModels();
     const result = await predictor(provider).predict(smiles("FC(F)(F)C(=O)[O-].FC(F)(F)C(=O)[O-].[Mg+2]"));
-    expect(result.resonances).toEqual([]);
+    expect(result.resonances).toHaveLength(2);
+    expect(result.resonances.every((resonance) => resonance.source === "typical-estimate")).toBe(true);
     const [warning] = f19Warnings(result);
     expect(warning.code).toBe(NmrWarningCodes.FluorineMultipleEnvironments);
     expect(warning.message.startsWith("¹⁹F prediction is limited to molecules with one fluorine environment in this version;")).toBe(true);
@@ -386,25 +394,31 @@ describe("¹⁹F fallback (§5): HOSE lookup, else no shift", () => {
     expect(failedShown.resonances).toHaveLength(1);
     expect(message(failedShown, NmrWarningCodes.GnnInferenceFailed)).toContain("¹⁹F shifts are HOSE lookup values");
 
-    // The HOSE lookup has no match, so nothing is shown and the warning must not claim a value.
+    // The HOSE lookup has no match: a typical estimate is shown and the warning says so.
     const unavailableNone = await predictor(missing, emptyAssets()).predict(smiles("FC(F)(F)c1ccccc1"));
-    expect(unavailableNone.resonances).toEqual([]);
+    expect(unavailableNone.resonances).toHaveLength(1);
+    expect(unavailableNone.resonances[0].source).toBe("typical-estimate");
     const unavailableText = message(unavailableNone, NmrWarningCodes.GnnModelUnavailable);
-    expect(unavailableText).toContain("no ¹⁹F shift is shown");
+    expect(unavailableText).toContain("¹⁹F shifts are typical-value estimates");
     expect(unavailableText).not.toContain("¹⁹F shifts are HOSE lookup values");
     const failedNone = await predictor(failing.provider, emptyAssets()).predict(smiles("FC(F)(F)c1ccccc1"));
-    expect(failedNone.resonances).toEqual([]);
+    expect(failedNone.resonances).toHaveLength(1);
+    expect(failedNone.resonances[0].source).toBe("typical-estimate");
     const failedText = message(failedNone, NmrWarningCodes.GnnInferenceFailed);
-    expect(failedText).toContain("no ¹⁹F shift is shown");
+    expect(failedText).toContain("¹⁹F shifts are typical-value estimates");
     expect(failedText).not.toContain("¹⁹F shifts are HOSE lookup values");
   });
 
-  it("gives no shift when neither the model nor the table has a value", async () => {
+  it("gives a typical estimate when neither the model nor the table has a value", async () => {
     const empty: F19HoseTable = { ...F19_ASSETS.table, environments: {} };
     const missing = new GnnModelRuntime({ fetchAsset: async () => { throw new Error("HTTP 404"); } });
     const result = await predictor(missing, counted({ ...F19_ASSETS, table: empty })).predict(smiles("FC(F)(F)c1ccccc1"));
-    expect(result.resonances).toEqual([]);
-    expect(result.warnings.some((entry) => entry.code === NmrWarningCodes.NoFragmentMatch && entry.details?.nucleus === "19F")).toBe(true);
+    expect(result.resonances).toHaveLength(1);
+    expect(result.resonances[0]).toMatchObject({ source: "typical-estimate", estimateKind: "CF3/on-C/aryl" });
+    const noMatch = result.warnings.find((entry) => entry.code === NmrWarningCodes.NoFragmentMatch && entry.details?.nucleus === "19F");
+    expect(noMatch?.message).toContain("typical-value estimate is shown");
+    expect(noMatch?.details?.estimatedAtoms).toEqual(noMatch?.atomIndices);
+    expect(noMatch?.message).not.toMatch(/omitted|no shift is shown/i);
   });
 });
 
@@ -417,17 +431,21 @@ describe("¹⁹F no-shift results are classified partial in a mixed request", ()
     const assets = { calls: { count: 0 }, load: async (): Promise<F19Assets> => { throw new Error("chunk failed"); } };
     const result = await predictor(fakeModels(-62).provider, assets).predict(mixed());
     expect(result.resonances.some((r) => r.nucleus === "13C")).toBe(true);
-    expect(fluorineOnly(result)).toEqual([]);
+    expect(fluorineOnly(result)).toHaveLength(1);
+    expect(fluorineOnly(result)[0].source).toBe("typical-estimate");
     expect(result.warnings.some((w) => w.code === NmrWarningCodes.GnnModelUnavailable && w.details?.reason === "load-failed")).toBe(true);
-    expect(result.warnings.some((w) => w.code === NmrWarningCodes.PartialPrediction && w.details?.nucleus === "19F")).toBe(true);
+    expect(result.warnings.some((w) => w.code === NmrWarningCodes.PartialPrediction && w.details?.nucleus === "19F")).toBe(false);
+    expect(result.warnings.some((w) => w.code === NmrWarningCodes.TypicalEstimated)).toBe(true);
     expect(determineAnalysisStatus(result)).toBe("partial");
   });
 
   it("is partial when the model is unavailable and the HOSE lookup has no match", async () => {
     const result = await predictor(missing(), counted({ ...F19_ASSETS, table: empty })).predict(mixed());
     expect(result.resonances.some((r) => r.nucleus === "13C")).toBe(true);
-    expect(fluorineOnly(result)).toEqual([]);
+    expect(fluorineOnly(result)).toHaveLength(1);
+    expect(fluorineOnly(result)[0].source).toBe("typical-estimate");
     expect(result.warnings.some((w) => w.code === NmrWarningCodes.GnnModelUnavailable)).toBe(true);
+    expect(result.warnings.some((w) => w.code === NmrWarningCodes.TypicalEstimated)).toBe(true);
     expect(determineAnalysisStatus(result)).toBe("partial");
   });
 
@@ -552,14 +570,16 @@ describe("¹⁹F in the panel", () => {
     expect(text).not.toContain(F19_MEASURED_ACCURACY.gate);
   });
 
-  it("explains a declined molecule plainly", async () => {
+  it("explains a model/HOSE-declined molecule and its typical estimate plainly", async () => {
     const result = await predictor(fakeModels().provider).predict(smiles("Fc1ccccc1"));
     const report = composePredictionReport(source, result);
     const text = json(report);
-    expect(text).toContain("no applicable prediction");
-    expect(text).toContain("No ¹⁹F shift is shown.");
-    expect(text).toContain("CF3 only");
-    expect(text).toContain("¹⁹F prediction covers CF3 groups only in this version; aryl-F is not predicted.");
+    expect(text).toContain("typical-estimated");
+    expect(text).toContain("Typical-value estimates (est. with a range) fill otherwise missing classes");
+    expect(text).toContain("¹⁹F GNN and HOSE lookup values remain limited to one CF3 environment");
+    expect(text).toContain("¹⁹F prediction covers CF3 groups only in this version; a typical-value estimate is shown for aryl-F.");
+    expect(text).not.toContain("aryl-F is not predicted");
+    expect(text).not.toContain("No ¹⁹F shift is shown.");
     expect(text).not.toContain("neither the configured reference database");
   });
 

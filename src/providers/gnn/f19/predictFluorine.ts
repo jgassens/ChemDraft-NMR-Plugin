@@ -3,31 +3,35 @@
  * pre-registered test.
  *
  * 1. Scope (`fluorineScope`). A molecule with more than one fluorine environment, or with a single
- *    environment of any type but CF3, gets no ¹⁹F shift and a plain warning naming the reason. Neither
- *    the model nor the HOSE table is consulted for it: no guess, and no HOSE-only value.
+ *    environment of any type but CF3, gets no model or HOSE value and a plain notice naming the
+ *    reason. The caller adds marked typical estimates for those classes. Neither the model nor the
+ *    HOSE table is consulted for them.
  * 2. A single-environment CF3 molecule is predicted on its fluorine-bearing fragment. The GNN predicts
  *    the class at its canonical representative atom; it declines the class when the §5 decline rules
  *    (`domainRules.assessNode`, with the ¹⁹F model's own training domain) decline any member atom.
  * 3. Fallback (§5): a declined class, or the class when the model is missing, fails its checksum, fails
  *    to load or fails at inference, takes the gate table's HOSE match with its `benchmarkTier` tier,
- *    labeled "HOSE lookup"; with no match it gets no shift. Nothing is ever averaged.
+ *    labeled "HOSE lookup"; with no match it gets no shift here. Nothing is ever averaged.
  * 4. Tiers for a GNN value (§5): with a HOSE match, |GNN − HOSE| ≤ band gives high at sphere 3–4 and
  *    medium at sphere 1–2; above the band the GNN value is kept with tier low, the warning "model and
  *    reference lookup disagree" and both values. Without a match: medium when every member atom and
  *    its neighbors have ≥ 500 training atoms of their (element, charge, radical) state, else low.
  *
  * The model and the table load lazily: only a CF3 molecule triggers either.
+ *
+ * Why an atom has no model or HOSE value is handed over as a reason; the caller words it once it knows
+ * what the finished result shows (`application/coverageNotices.ts`).
  */
 import type * as OCL from "openchemlib";
 
+import type { PendingNotice } from "../../../application/coverageNotices";
 import type { NmrPredictionModel, NmrReferenceDatabase, NmrResonance } from "../../../domain/contracts";
-import { nmrWarning, NmrWarningCodes, type NmrPredictionWarning } from "../../../domain/warnings";
+import { nmrWarning, NmrWarningCodes } from "../../../domain/warnings";
 import { nucleusLabel } from "../../../domain/nucleusLabel";
 import { prepareProductionLookup, productionClassRepresentative, type ProductionLookupContext } from "../../ocl/productionLookup";
 import {
   assessNode,
   describeNode,
-  GNN_DECLINE_RULE_DESCRIPTIONS,
   GNN_DECLINE_RULES,
   gnnDisagrees,
   gnnTier,
@@ -54,12 +58,9 @@ const F19_LABEL = nucleusLabel(F19);
 /** The phrase docs/f19-benchmark.md §5 prescribes for a disagreement (same as ¹H/¹³C). */
 const DISAGREEMENT_PHRASE = "model and reference lookup disagree";
 
-/** The two plain decline warnings of this version (docs/f19-benchmark.md §6). */
+/** The plain decline warning for more than one environment (docs/f19-benchmark.md §6). */
 export const F19_MULTIPLE_ENVIRONMENTS_MESSAGE =
   `${F19_LABEL} prediction is limited to molecules with one fluorine environment in this version.`;
-export function f19TypeNotPredictedMessage(type: string): string {
-  return `${F19_LABEL} prediction covers CF3 groups only in this version; ${type} is not predicted.`;
-}
 
 /** Loads the ¹⁹F training domain and gate table (a dynamic import by default). */
 export type F19AssetLoader = () => Promise<F19Assets>;
@@ -79,7 +80,7 @@ export interface FluorinePredictionOptions {
 
 export interface FluorinePredictionOutcome {
   resonances: NmrResonance[];
-  warnings: NmrPredictionWarning[];
+  notices: PendingNotice[];
   /** The ¹⁹F table's provenance; `dataChecksum` is present when the table itself was loaded. */
   database: NmrReferenceDatabase;
   /** The ¹⁹F model, present when a GNN prediction is shown. */
@@ -113,31 +114,28 @@ export async function predictFluorine(options: FluorinePredictionOptions): Promi
   const { molecule, context, models, loadAssets } = options;
   const band = options.band ?? F19_AGREEMENT_BAND_PPM;
   const checkAborted = options.checkAborted ?? (() => undefined);
-  const warnings: NmrPredictionWarning[] = [];
-  const declined = (): FluorinePredictionOutcome => ({ resonances: [], warnings, database: f19ReferenceDatabase() });
+  const notices: PendingNotice[] = [];
+  const declined = (): FluorinePredictionOutcome => ({ resonances: [], notices, database: f19ReferenceDatabase() });
 
   const scope = fluorineScope(molecule, context);
   switch (scope.kind) {
     case "none":
       return declined();
     case "multiple-environments":
-      warnings.push(nmrWarning(NmrWarningCodes.FluorineMultipleEnvironments, F19_MULTIPLE_ENVIRONMENTS_MESSAGE, {
+      notices.push(nmrWarning(NmrWarningCodes.FluorineMultipleEnvironments, F19_MULTIPLE_ENVIRONMENTS_MESSAGE, {
         atomIndices: scope.fluorines,
         details: { nucleus: F19, environments: scope.environments }
       }));
       return declined();
     case "multiple-fragments":
-      warnings.push(nmrWarning(
+      notices.push(nmrWarning(
         NmrWarningCodes.FluorineMultipleEnvironments,
         `${F19_MULTIPLE_ENVIRONMENTS_MESSAGE.slice(0, -1)}; here the fluorine atoms are in ${scope.fragments} separate fragments, which this version does not treat as one environment.`,
         { atomIndices: scope.fluorines, details: { nucleus: F19, fragments: scope.fragments } }
       ));
       return declined();
     case "type-not-predicted":
-      warnings.push(nmrWarning(NmrWarningCodes.FluorineTypeNotPredicted, f19TypeNotPredictedMessage(scope.type), {
-        atomIndices: scope.fluorines,
-        details: { nucleus: F19, fluorineType: scope.type }
-      }));
+      notices.push({ reason: "fluorine-type", atoms: scope.fluorines, type: scope.type });
       return declined();
     case "cf3":
       break;
@@ -149,18 +147,10 @@ export async function predictFluorine(options: FluorinePredictionOptions): Promi
     assets = await loadAssets();
   } catch (error) {
     checkAborted();
-    warnings.push(nmrWarning(
-      NmrWarningCodes.GnnModelUnavailable,
-      `The ${F19_LABEL} model data could not be loaded, so no ${F19_LABEL} shift is shown. ${error instanceof Error ? error.message : String(error)}`,
-      { atomIndices: atoms, details: { nucleus: F19, reason: "load-failed" } }
-    ));
-    // The gate table is unreadable too, so no HOSE value can stand in: the CF3 group has no shift. The
-    // analysis status counts GnnModelUnavailable alone as complete, so say that the result is partial.
-    warnings.push(nmrWarning(
-      NmrWarningCodes.PartialPrediction,
-      `No ${F19_LABEL} shift was predicted for atoms ${atoms.join(", ")} (zero-based) because the ${F19_LABEL} data could not be loaded.`,
-      { atomIndices: atoms, details: { nucleus: F19, reason: "load-failed" } }
-    ));
+    // The gate table is unreadable too, so no HOSE value can stand in either.
+    notices.push({
+      reason: "model-failure", nucleus: F19, failure: "data", cause: "load-failed", message: errorText(error), atoms
+    });
     return declined();
   }
   checkAborted();
@@ -184,37 +174,20 @@ export async function predictFluorine(options: FluorinePredictionOptions): Promi
     : lookupF19Hose(assets.table, context, atoms[0]);
 
   const fallback = (declines: readonly GnnDeclineRule[]): FluorinePredictionOutcome => {
-    if (declines.length > 0) {
-      const reasons = declines.map((rule) => GNN_DECLINE_RULE_DESCRIPTIONS[rule]).join("; ");
-      warnings.push(nmrWarning(
-        NmrWarningCodes.GnnDeclined,
-        `GNN prediction withheld for ${F19_LABEL} atoms ${atoms.join(", ")} (zero-based): ${reasons}. The HOSE lookup value is shown instead where one exists.${hose ? "" : " No HOSE lookup value exists for them, so no shift is shown there."}`,
-        { atomIndices: atoms, details: { nucleus: F19, rules: [...declines] } }
-      ));
-    }
+    if (declines.length > 0) notices.push({ reason: "declined", nucleus: F19, groups: [{ rules: declines, atoms }] });
     if (!hose) {
-      warnings.push(nmrWarning(
-        NmrWarningCodes.NoFragmentMatch,
-        `No ${F19_LABEL} HOSE lookup match for atoms ${atoms.join(", ")}; no ${F19_LABEL} shift is shown.`,
-        { atomIndices: atoms, details: { nucleus: F19 } }
-      ));
-      return { resonances: [], warnings, database };
+      notices.push({ reason: "no-match", nucleus: F19, atoms });
+      return { resonances: [], notices, database };
     }
     if (hose.sphere <= 1) {
-      warnings.push(nmrWarning(
+      notices.push(nmrWarning(
         NmrWarningCodes.LowHoseSphereMatch,
         `${F19_LABEL} ${hose.deltaPpm} ppm matched only a 1-sphere environment; confidence is low.`,
         { severity: "info", atomIndices: atoms }
       ));
     }
-    return { resonances: [hoseResonance(atoms, hose, declines)], warnings, database };
+    return { resonances: [hoseResonance(atoms, hose, declines)], notices, database };
   };
-
-  // What happens to the class when the model cannot give a value: the HOSE value, or nothing. The
-  // warning says which, so it never implies a value that is not shown.
-  const fallbackOutcome = hose
-    ? `${F19_LABEL} shifts are HOSE lookup values.`
-    : `no HOSE lookup value exists for these atoms, so no ${F19_LABEL} shift is shown.`;
 
   // Decline assessment over every member atom of the class (§5, rules 1–5).
   let features: GnnMoleculeFeatures | undefined;
@@ -249,11 +222,7 @@ export async function predictFluorine(options: FluorinePredictionOptions): Promi
   const state = await models.load(F19);
   checkAborted();
   if (state.status === "unavailable") {
-    warnings.push(nmrWarning(
-      NmrWarningCodes.GnnModelUnavailable,
-      `The ${F19_LABEL} GNN model is unavailable (${state.reason}); ${fallbackOutcome} ${state.message}`,
-      { details: { nucleus: F19, reason: state.reason } }
-    ));
+    notices.push({ reason: "model-failure", nucleus: F19, failure: "unavailable", cause: state.reason, message: state.message });
     return fallback([]);
   }
 
@@ -262,11 +231,7 @@ export async function predictFluorine(options: FluorinePredictionOptions): Promi
     predictions = await state.model.run({ features, tensors: packGnnInputs(features) });
   } catch (error) {
     checkAborted();
-    warnings.push(nmrWarning(
-      NmrWarningCodes.GnnInferenceFailed,
-      `GNN inference failed for ${F19_LABEL}; ${fallbackOutcome} ${error instanceof Error ? error.message : String(error)}`,
-      { details: { nucleus: F19 } }
-    ));
+    notices.push({ reason: "model-failure", nucleus: F19, failure: "inference", message: errorText(error) });
     return fallback([]);
   }
   checkAborted();
@@ -279,13 +244,17 @@ export async function predictFluorine(options: FluorinePredictionOptions): Promi
   const disagrees = gnnDisagrees(value, lookup, sphere, band);
   const resonance = gnnResonance(atoms, value, tier, hose, disagrees);
   if (disagrees && hose) {
-    warnings.push(nmrWarning(
+    notices.push(nmrWarning(
       NmrWarningCodes.ModelLookupDisagreement,
       `${F19_LABEL} atoms ${atoms.join(", ")}: ${DISAGREEMENT_PHRASE} (GNN prediction ${resonance.deltaPpm.toFixed(2)} ppm, HOSE lookup ${hose.deltaPpm.toFixed(2)} ppm, agreement band ${band} ppm). The GNN value is shown with tier low; the values are not averaged.`,
       { atomIndices: atoms, details: { nucleus: F19, gnnPpm: resonance.deltaPpm, lookupPpm: hose.deltaPpm, bandPpm: band } }
     ));
   }
-  return { resonances: [resonance], warnings, database, model: f19PredictionModel() };
+  return { resonances: [resonance], notices, database, model: f19PredictionModel() };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function atomRefs(atoms: readonly number[]): NmrResonance["atomRefs"] {

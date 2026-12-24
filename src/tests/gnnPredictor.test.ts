@@ -289,8 +289,8 @@ describe("GnnShiftPredictor declines (ABSTENTION.md section 1) and fallback (sec
     const result = await new GnnShiftPredictor({ models: provider, hose: stubHose([hoseMatch("13C", [0], 13.9, 2)]) })
       .predict(fixtureMolfile("ethyl radical"));
     expect(byAtoms(result, "13C", [0])).toMatchObject({ method: "HOSE lookup", deltaPpm: 13.9, modelDeclines: ["charge_radical"] });
-    // No HOSE value for the radical carbon: no shift.
-    expect(byAtoms(result, "13C", [1])).toBeUndefined();
+    // No HOSE value for the radical carbon: a marked typical estimate fills the class.
+    expect(byAtoms(result, "13C", [1])).toMatchObject({ method: "Typical estimate", source: "typical-estimate" });
     expect(runs).toHaveLength(0); // everything declined: the model is not run
     expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.GnnDeclined)?.message).toContain("rule 2");
   });
@@ -302,7 +302,7 @@ describe("GnnShiftPredictor declines (ABSTENTION.md section 1) and fallback (sec
     });
     const rare = await new GnnShiftPredictor({ models: fakeModels().provider, hose: stubHose([]), domain: withNeutralCarbon(19) }).predict(smiles("CC"));
     const known = await new GnnShiftPredictor({ models: fakeModels().provider, hose: stubHose([]), domain: withNeutralCarbon(20) }).predict(smiles("CC"));
-    expect(rare.resonances).toEqual([]);
+    expect(rare.resonances).toEqual([expect.objectContaining({ method: "Typical estimate", source: "typical-estimate" })]);
     expect(rare.warnings.find((warning) => warning.code === NmrWarningCodes.GnnDeclined)?.details).toMatchObject({ rules: ["charge_radical"] });
     // 20 passes the decline but not the 500-atom margin: no HOSE match → tier low.
     expect(known.resonances).toEqual([expect.objectContaining({ method: "GNN prediction", tier: "low" })]);
@@ -340,7 +340,7 @@ describe("GnnShiftPredictor declines (ABSTENTION.md section 1) and fallback (sec
     expect(larger.resonances.every((resonance) => resonance.method === "GNN prediction")).toBe(true);
   }, 60_000);
 
-  it("no shift when both the GNN declines and the HOSE lookup has no match (nothing is fabricated)", async () => {
+  it("uses a typical estimate when both the GNN declines and the HOSE lookup has no match", async () => {
     const omitted = nmrWarning(NmrWarningCodes.NoFragmentMatch, "No 13C database match for atoms 1; omitted.", {
       atomIndices: [1],
       details: { nucleus: "13C" }
@@ -352,9 +352,14 @@ describe("GnnShiftPredictor declines (ABSTENTION.md section 1) and fallback (sec
       models: fakeModels().provider,
       hose: stubHose([hoseMatch("13C", [0], 13.9, 2)], [omitted, partial])
     }).predict(fixtureMolfile("ethyl radical"));
-    expect(result.resonances.map((resonance) => resonance.atomRefs[0].sourceAtomIndex)).toEqual([0]);
-    expect(codes(result)).toEqual(expect.arrayContaining([NmrWarningCodes.NoFragmentMatch, NmrWarningCodes.PartialPrediction]));
-    expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.GnnDeclined)?.message).toContain("no shift is shown");
+    expect(result.resonances.map((resonance) => resonance.atomRefs[0].sourceAtomIndex)).toEqual([0, 1]);
+    expect(result.resonances[1]).toMatchObject({ source: "typical-estimate", estimateKind: "sp3/CH2" });
+    expect(codes(result)).toEqual(expect.arrayContaining([NmrWarningCodes.TypicalEstimated, NmrWarningCodes.NoFragmentMatch]));
+    const noMatch = result.warnings.find((warning) => warning.code === NmrWarningCodes.NoFragmentMatch);
+    expect(noMatch).toMatchObject({ atomIndices: [1], details: { nucleus: "13C", estimatedAtoms: [1] } });
+    expect(noMatch?.details).not.toHaveProperty("withoutShiftAtoms");
+    expect(noMatch?.message).toBe("No ¹³C database match for atom 1; a typical-value estimate is shown.");
+    expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.GnnDeclined)?.message).toContain("typical-value estimate is shown");
   });
 
   it("falls back to the HOSE engine's own result, unchanged but labeled, when the model fails its checksum", async () => {
@@ -379,31 +384,37 @@ describe("GnnShiftPredictor declines (ABSTENTION.md section 1) and fallback (sec
       })
     };
     const result = await new GnnShiftPredictor({ models: failing, hose: stubHose([hoseMatch("13C", [0], 18, 3)]) }).predict(smiles("CCO"));
-    expect(result.resonances).toEqual([expect.objectContaining({ method: "HOSE lookup", deltaPpm: 18 })]);
+    expect(result.resonances).toEqual([
+      expect.objectContaining({ method: "HOSE lookup", deltaPpm: 18 }),
+      expect.objectContaining({ method: "Typical estimate", source: "typical-estimate" })
+    ]);
     expect(codes(result)).toContain(NmrWarningCodes.GnnInferenceFailed);
   });
 });
 
 describe("GnnShiftPredictor labels and notices", () => {
-  it("labels every resonance GNN prediction or HOSE lookup, and keeps fallback evidence intact", async () => {
+  it("labels real methods and typical estimates, and keeps fallback evidence intact", async () => {
     const { provider } = fakeModels({ "13C": { 0: 10, 4: 10, 6: 10, 8: 10 } });
     const result = await new GnnShiftPredictor({ models: provider, now: () => "t" }).predict(smiles("CC[Sn](CC)(CC)CC"));
     expect(result.resonances.length).toBeGreaterThan(0);
     for (const resonance of result.resonances) {
-      expect(["GNN prediction", "HOSE lookup"]).toContain(resonance.method);
+      expect(["GNN prediction", "HOSE lookup", "Typical estimate"]).toContain(resonance.method);
       if (resonance.method === "GNN prediction") {
         expect(resonance).toMatchObject({ source: "model", evidence: { method: "gnn" } });
         expect(["high", "medium", "low"]).toContain(resonance.tier);
         expect(resonance.uncertainty).toBeUndefined();
       } else {
         expect(resonance.tier).toBeUndefined();
-        expect(["lookup", "rule-estimate"]).toContain(resonance.source);
+        expect(["lookup", "rule-estimate", "typical-estimate"]).toContain(resonance.source);
       }
     }
     expect(result.backend).toMatchObject({ id: "chemdraft.gnn-hose", method: "gnn", model: { id: "chemdraft.gnn-shift", nuclei: ["13C"] } });
     expect(NmrPredictionResultSchema.safeParse(result).success).toBe(true);
-    // No calibrated probabilities anywhere in the result.
-    expect(JSON.stringify(result)).not.toMatch(/%|probabilit|confidence interval/i);
+    // The metal-bound estimate describes its wide range without repeating the kind's quantile points.
+    const serialized = JSON.stringify(result);
+    expect(serialized.match(/\d+(?:\.\d+)?%/g) ?? []).toEqual([]);
+    expect(serialized).not.toMatch(/probabilit|confidence interval/i);
+    expect(serialized).not.toMatch(/confidence[^"\n]{0,100}\d+(?:\.\d+)?\s*%|\d+(?:\.\d+)?\s*%\s*confidence/i);
   });
 
   it("drops HOSE notices about resonances the GNN replaced and keeps those about what is shown", async () => {
@@ -415,10 +426,14 @@ describe("GnnShiftPredictor labels and notices", () => {
     const result = await new GnnShiftPredictor({ models: provider, now: () => "t" }).predict(request);
     expect(byAtoms(result, "13C", [0, 4, 6, 8])?.method).toBe("GNN prediction");
     expect(result.warnings.some((warning) => warning.code === NmrWarningCodes.LowHoseSphereMatch && warning.atomIndices?.join() === "0,4,6,8")).toBe(false);
-    // The declined CH2 has no shift at all: the omission notices stay, recounted.
-    expect(byAtoms(result, "13C", [1, 3, 5, 7])).toBeUndefined();
-    expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.NoFragmentMatch)?.atomIndices).toEqual([1, 3, 5, 7]);
-    expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.PartialPrediction)?.details).toEqual({ omittedEnvironmentCount: 4 });
+    // The declined CH2 class is drawn as a metal-bound typical estimate; omission notices are gone.
+    expect(byAtoms(result, "13C", [1, 3, 5, 7])).toMatchObject({ source: "typical-estimate", estimateKind: "metal-bound" });
+    const noMatch = result.warnings.find((warning) => warning.code === NmrWarningCodes.NoFragmentMatch);
+    expect(noMatch?.atomIndices).toEqual([1, 3, 5, 7]);
+    expect(noMatch?.message).toContain("typical-value estimate is shown");
+    expect(noMatch?.message).not.toMatch(/omitted|no shift is shown/i);
+    expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.PartialPrediction)).toBeUndefined();
+    expect(result.warnings.find((warning) => warning.code === NmrWarningCodes.TypicalEstimated)).toBeDefined();
   });
 
   it("recounts the rule-estimate summary over the estimates still shown", async () => {
@@ -459,10 +474,11 @@ describe("GnnShiftPredictor labels and notices", () => {
     }
   });
 
-  it("omits labile protons the request did not ask for, as the HOSE engine does", async () => {
+  it("keeps labile protons out of the model run and fills their class with a typical estimate", async () => {
     const { provider, runs } = fakeModels({ "1H": { 0: 1.2, 1: 3.6, 2: 2 } });
     const result = await new GnnShiftPredictor({ models: provider, now: () => "t" }).predict(smiles("CCO", ["1H"]));
-    expect(result.resonances.map((resonance) => resonance.atomRefs.map((ref) => ref.sourceAtomIndex).join())).toEqual(["0", "1"]);
+    expect(result.resonances.map((resonance) => resonance.atomRefs.map((ref) => ref.sourceAtomIndex).join())).toEqual(["0", "1", "2"]);
+    expect(result.resonances[2]).toMatchObject({ source: "typical-estimate", estimateKind: "on-O/other" });
     expect(runs).toHaveLength(1);
   });
 });

@@ -132,7 +132,7 @@ describe("OclHosePredictor", () => {
     ["p-xylene", "Cc1ccc(C)cc1", "13C", [[[0, 5], 2], [[1, 4], 2], [[2, 3, 6, 7], 4]]],
     ["p-xylene", "Cc1ccc(C)cc1", "1H", [[[0, 5], 6], [[2, 3, 6, 7], 4]]],
     ["ethanol", "CCO", "13C", [[[0], 1], [[1], 1]]],
-    ["ethanol", "CCO", "1H", [[[0], 3], [[1], 2]]],
+    ["ethanol", "CCO", "1H", [[[0], 3], [[1], 2], [[2], 1]]],
     ["(R,R)-2,3-dibromobutane", "C[C@H](Br)[C@H](Br)C", "13C", [[[0, 5], 2], [[1, 3], 2]]],
     ["(R,R)-2,3-dibromobutane", "C[C@H](Br)[C@H](Br)C", "1H", [[[0, 5], 6], [[1, 3], 2]]],
     ["meso-2,3-dibromobutane", "C[C@H](Br)[C@@H](Br)C", "13C", [[[0, 5], 2], [[1, 3], 2]]],
@@ -154,7 +154,10 @@ describe("OclHosePredictor", () => {
         [...expectedClasses].map(([, nEquivalent]) => nEquivalent).sort((a, b) => a - b)
       );
       if (smiles === "CCO" && nucleus === "1H") {
-        expect(result.warnings.map((warning) => warning.code)).toContain("NMR_LABILE_PROTON_OMITTED");
+        expect(result.warnings.map((warning) => warning.code)).toContain("NMR_TYPICAL_ESTIMATED");
+        expect(result.resonances.find((resonance) => resonance.atomRefs[0].sourceAtomIndex === 2)).toMatchObject({
+          source: "typical-estimate", estimateKind: "on-O/other"
+        });
       }
     }
   );
@@ -318,43 +321,49 @@ describe("OclHosePredictor", () => {
     }
   });
 
-  it("omits unsupported unmatched silicon environments instead of fabricating shifts", async () => {
+  it("marks an unsupported unmatched silicon environment as a typical estimate", async () => {
     const result = await predict(new OclHosePredictor({ database: database() }), "C[Si](C)(C)C");
-    expect(result.resonances).toHaveLength(0);
+    expect(result.resonances).toHaveLength(1);
+    expect(result.resonances[0]).toMatchObject({ source: "typical-estimate", equivalentNuclei: 4 });
+    expect(result.resonances[0].range).toBeDefined();
+    expect(result.resonances[0].basis).toBeTruthy();
     expect(result.warnings.map((warning) => warning.code)).toEqual(
-      expect.arrayContaining(["NMR_UNSUPPORTED_ELEMENT", "NMR_NO_FRAGMENT_MATCH", "NMR_PARTIAL_PREDICTION"])
+      expect.arrayContaining(["NMR_UNSUPPORTED_ELEMENT", "NMR_TYPICAL_ESTIMATED"])
     );
-    expect(result.warnings.find((warning) => warning.code === "NMR_NO_FRAGMENT_MATCH")?.details).toMatchObject({
-      estimateInapplicableReason: "unsupported-substituent"
-    });
+    const noMatch = result.warnings.find((warning) => warning.code === "NMR_NO_FRAGMENT_MATCH");
+    expect(noMatch?.details).toMatchObject({ estimateInapplicableReason: "unsupported-substituent" });
+    expect(noMatch?.message).toContain("typical-value estimate is shown");
   });
 
   it.each([
     ["imine", "CC=N", 1, "unsupported-bonding-environment"],
     ["nitrile", "CC#N", 1, "unsupported-bonding-environment"]
-  ])("omits an unmatched multiply bonded heteroatom %s carbon", async (_name, smiles, atom, reason) => {
+  ])("gives an unmatched multiply bonded heteroatom %s carbon a typical estimate", async (_name, smiles, atom, reason) => {
     const result = await predict(new OclHosePredictor({ database: database() }), smiles);
-    expect(
-      result.resonances.some((resonance) => resonance.atomRefs.some((ref) => ref.sourceAtomIndex === atom))
-    ).toBe(false);
-    expect(
-      result.warnings.some(
-        (warning) =>
-          warning.code === "NMR_NO_FRAGMENT_MATCH" &&
-          warning.atomIndices?.includes(atom) &&
-          warning.details?.estimateInapplicableReason === reason
-      )
-    ).toBe(true);
+    const resonance = result.resonances.find((candidate) => candidate.atomRefs.some((ref) => ref.sourceAtomIndex === atom));
+    expect(resonance).toMatchObject({ source: "typical-estimate" });
+    expect(resonance?.range).toBeDefined();
+    expect(resonance?.basis).toBeTruthy();
+    const noMatch = result.warnings.find((warning) =>
+      warning.code === "NMR_NO_FRAGMENT_MATCH" && warning.atomIndices?.includes(atom));
+    expect(noMatch?.details?.estimateInapplicableReason).toBe(reason);
+    expect(noMatch?.message).toContain("typical-value estimate is shown");
   });
 
-  it("does not apply the benzene carbon rule to an unmatched heteroaromatic ring", async () => {
+  it("uses typical values, not the benzene functional-class rule, for an unmatched heteroaromatic ring", async () => {
     const result = await predict(new OclHosePredictor({ database: database() }), "n1ccccc1");
-    expect(result.resonances).toHaveLength(0);
-    expect(
-      result.warnings.some(
-        (warning) => warning.details?.estimateInapplicableReason === "heteroaromatic-ring"
-      )
-    ).toBe(true);
+    expect(result.resonances).toHaveLength(3);
+    for (const resonance of result.resonances) {
+      expect(resonance).toMatchObject({ source: "typical-estimate", estimateKind: "aromatic/CH" });
+      expect(resonance.range).toBeDefined();
+      expect(resonance.basis).toBeTruthy();
+    }
+    const refused = result.warnings.filter((warning) =>
+      warning.code === "NMR_NO_FRAGMENT_MATCH" && warning.details?.estimateInapplicableReason === "heteroaromatic-ring");
+    expect(refused).toHaveLength(3);
+    expect(refused.flatMap((warning) => warning.atomIndices ?? []).sort((a, b) => a - b)).toEqual(
+      result.resonances.flatMap((resonance) => resonance.atomRefs.map((ref) => ref.sourceAtomIndex)).sort((a, b) => a - b)
+    );
   });
 
   it("honors options.statistic for both median and mean", async () => {
@@ -371,8 +380,9 @@ describe("OclHosePredictor", () => {
   ])("preserves the HOSE value and offers no invalid increment for %s", async (_name, smiles) => {
     const predictor = new OclHosePredictor({ database: shallowDatabase(smiles, "1H", { median: 8.66, mean: 8.8 }) });
     const result = await predict(predictor, smiles, "1H");
-    expect(result.resonances.length).toBeGreaterThan(0);
-    expect(result.resonances.every((resonance) => resonance.deltaPpm === 8.66)).toBe(true);
+    const matched = result.resonances.filter((resonance) => resonance.evidence?.method === "hose-fragment");
+    expect(matched.length).toBeGreaterThan(0);
+    expect(matched.every((resonance) => resonance.deltaPpm === 8.66)).toBe(true);
     expect(result.resonances.every((resonance) => resonance.crossCheck === undefined)).toBe(true);
   });
 
@@ -758,9 +768,11 @@ M  END
       expect(included.warnings.map((warning) => warning.code)).toContain(
         "NMR_SECOND_ORDER_PATTERN_LIKELY"
       );
-      expect(ignored.resonances.some((resonance) =>
+      const ignoredLabile = ignored.resonances.find((resonance) =>
         resonance.atomRefs.some((ref) => ref.sourceAtomIndex === 0)
-      )).toBe(false);
+      );
+      expect(ignoredLabile?.source).toBe("typical-estimate");
+      expect(ignoredLabile?.multiplet).toBeUndefined();
       expect(ignored.warnings.map((warning) => warning.code)).not.toContain(
         "NMR_SECOND_ORDER_PATTERN_LIKELY"
       );

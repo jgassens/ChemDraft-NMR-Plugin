@@ -8,11 +8,16 @@
  */
 import * as OCL from "openchemlib";
 
+import { normalizeMetalLigands } from "../../application/normalizeStructure";
 import type { ChemicalStructureInput } from "../../domain/contracts";
+import { countedMetalAtoms } from "../../domain/metals";
 
-/** Parse a structure exactly as the predictors do (normalizeStructure), so atom indices agree. */
+/** Parse a structure exactly as the predictors do (normalizeStructure), so atom indices and, next to
+ *  a metal, hydrogen counts agree. */
 export function parseStructure(source: ChemicalStructureInput): OCL.Molecule {
-  return source.format === "smiles" ? OCL.Molecule.fromSmiles(source.value) : OCL.Molecule.fromMolfile(source.value);
+  const molecule = source.format === "smiles" ? OCL.Molecule.fromSmiles(source.value) : OCL.Molecule.fromMolfile(source.value);
+  if (countedMetalAtoms(molecule).length > 0) normalizeMetalLigands(molecule);
+  return molecule;
 }
 
 /**

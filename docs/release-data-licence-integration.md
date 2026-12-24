@@ -1,6 +1,6 @@
 # Data license integration
 
-Root `package.json` declares four bundled data assets under `dataLicenses`.
+Root `package.json` declares five data assets under `dataLicenses`.
 The NMRShiftDB2-derived ¹H/¹³C shift statistics and the NMRShiftDB2-derived GNN
 model weights (with their training-domain counts) use the **nmrshiftdb2 Database
 License (ODbL-derived)**. The Ilm-NMR-P31-derived ³¹P shift statistics use
@@ -11,8 +11,19 @@ GitHub copy the table was built from carries its own BSD-3-Clause license, copyr
 training-domain counts and HOSE table (`src/providers/gnn/model-19F/`) also use
 **CC BY 4.0**; their entry is `F19_DATA_LICENSE_ENTRY` in
 `src/providers/gnn/modelRelease.ts`, and the test requires `package.json` to carry it
-verbatim. The plugin code uses MIT.
-[NMRShiftDB2 notice](../src/providers/ocl/NMRSHIFTDB2_LICENSE.md) · [Ilm-NMR-P31 license](../src/providers/ocl/ILM_NMR_P31_LICENSE.md) · [NMRexp ¹⁹F notice](../src/providers/gnn/model-19F/NMREXP_LICENSE.md)
+verbatim. The typical shift values (`src/providers/typical/typical-shifts.json`,
+summary values only; [method](typical-shifts.md)) come from three sources whose values
+stay under their own keys and licenses: NMRexp (**CC BY 4.0**, the ¹⁹F main source; this
+makes NMRexp a direct source of typical values, separate from the ¹⁹F model entry),
+Ilm-NMR-P31 v3.0 (**CC BY 4.0**, the ³¹P main source) and NMRShiftDB2 (**nmrshiftdb2
+Database License**, ¹H/¹³C and the second ¹⁹F/³¹P source). Their entry is
+`TYPICAL_SHIFTS_DATA_LICENSE_ENTRY` in `src/providers/typical/dataLicense.ts`; the
+NMRShiftDB2 entry's `attribution` and the Ilm-NMR-P31 entry's `note` end with the
+sentences `NMRSHIFTDB2_TYPICAL_SHIFTS_ADDITION` and `ILM_TYPICAL_SHIFTS_ADDITION` from the
+same file. The test requires `package.json` to carry all three verbatim. Nothing uses the
+table yet, so the built package does not contain it; the declaration and its notice ship.
+The plugin code uses MIT.
+[NMRShiftDB2 notice](../src/providers/ocl/NMRSHIFTDB2_LICENSE.md) · [Ilm-NMR-P31 license](../src/providers/ocl/ILM_NMR_P31_LICENSE.md) · [NMRexp ¹⁹F notice](../src/providers/gnn/model-19F/NMREXP_LICENSE.md) · [Typical shift values notice](../src/providers/typical/TYPICAL_SHIFTS_LICENSE.md)
 
 The host's `tools/plugin-extract/gates.ts` reads `package.json` and validates
 `dataLicenses`: each dataset requires non-empty `name` and `license` fields,

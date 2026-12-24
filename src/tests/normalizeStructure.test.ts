@@ -70,8 +70,8 @@ describe("normalizeStructure", () => {
       normalizeStructure({ format: "smiles", value: "[CH3]" }).normalized.warnings.map((warning) => warning.code)
     ).toContain("NMR_RADICAL_NOT_SUPPORTED");
     expect(
-      normalizeStructure({ format: "smiles", value: "[SiH4]" }).normalized.warnings.map((warning) => warning.code)
-    ).toContain("NMR_UNSUPPORTED_ELEMENT");
+      normalizeStructure({ format: "smiles", value: "[SiH4]" }).notices
+    ).toContainEqual(expect.objectContaining({ reason: "unsupported-element", atoms: [0], elements: ["Si"], metals: [] }));
   });
 
   it("preserves D but discloses first-order hydrogen matching instead of refusing it", () => {
